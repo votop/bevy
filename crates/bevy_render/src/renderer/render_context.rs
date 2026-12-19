@@ -25,6 +25,9 @@ use wgpu::CommandBuffer;
 #[derive(Default)]
 struct PendingCommandBuffersInner {
     commands: Vec<PendingCommandBuffer>,
+    /// Whether [`PendingCommandBuffers::finish`] has handed out command buffers since the last
+    /// [`PendingCommandBuffers::take_finished_any`].
+    finished_any: bool,
 }
 
 enum PendingCommandBuffer {
@@ -99,6 +102,7 @@ impl PendingCommandBuffers {
         #[cfg(feature = "trace")]
         let _finish_command_buffers_span = info_span!("finish_command_buffers").entered();
 
+        self.0.finished_any |= !self.0.commands.is_empty();
         let commands = self.0.commands.drain(..);
 
         #[cfg(target_arch = "wasm32")]
@@ -110,6 +114,12 @@ impl PendingCommandBuffers {
         {
             finish_parallel(commands)
         }
+    }
+
+    /// Returns whether [`finish`](Self::finish) has handed out command buffers, which its caller
+    /// submits, since the last call of this method.
+    pub(crate) fn take_finished_any(&mut self) -> bool {
+        core::mem::take(&mut self.0.finished_any)
     }
 
     pub fn is_empty(&self) -> bool {
