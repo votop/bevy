@@ -1092,13 +1092,10 @@ impl AsBindGroupShaderType<StandardMaterialUniform> for StandardMaterial {
         if self.emissive_texture.is_some() {
             flags |= StandardMaterialFlags::EMISSIVE_TEXTURE;
         }
-        if let Some(handle) = &self.metallic_roughness_texture {
+        // A map of two channels keeps the order of glTF, occlusion then roughness: one picture is then
+        // both maps of a material without metal.
+        if self.metallic_roughness_texture.is_some() {
             flags |= StandardMaterialFlags::METALLIC_ROUGHNESS_TEXTURE;
-            if images.get(handle.id()).is_some_and(|texture| {
-                texture.texture_descriptor.format.channels() == TextureChannel::RG
-            }) {
-                flags |= StandardMaterialFlags::METALLIC_ROUGHNESS_RG;
-            }
         }
         if self.occlusion_texture.is_some() {
             flags |= StandardMaterialFlags::OCCLUSION_TEXTURE;
