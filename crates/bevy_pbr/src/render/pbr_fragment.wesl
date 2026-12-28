@@ -109,12 +109,12 @@ fn pbr_input_from_standard_material(
     var bias: SampleBias;
 @if(MESHLET_MESH_MATERIAL_PASS) {
     // Apply mip bias by scaling the gradients used by textureSampleGrad.
-    let mip_scale = exp2(view.mip_bias);
+    let mip_scale = exp2(pbr_functions::mip_bias_at(in.world_position.xyz));
     bias.ddx_uv = in.ddx_uv * mip_scale;
     bias.ddy_uv = in.ddy_uv * mip_scale;
 }
 @else {
-    bias.mip_bias = view.mip_bias;
+    bias.mip_bias = pbr_functions::mip_bias_at(in.world_position.xyz);
 }
 
 // TODO: Transforming UVs mean we need to apply derivative chain rule for meshlet mesh material pass

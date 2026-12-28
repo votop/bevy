@@ -22,6 +22,7 @@ import package::{
 import package::render::mesh_view_bindings::globals;
 import package::render::view_transformations::{position_world_to_ndc};
 import bevy_render::maths::{E, powsafe};
+import bevy_render::view::held_level;
 
 @if(STANDARD_MATERIAL_SPECULAR_TRANSMISSION) import package::transmission;
 
@@ -45,6 +46,12 @@ struct SampleBias {
     ddy_uv: vec2<f32>,
     @else   // MESHLET_MESH_MATERIAL_PASS
     mip_bias: f32,
+}
+
+/// Bias of the level of the pictures at a place: that of the camera, and what keeps them as they were where its view is held.
+fn mip_bias_at(place: vec3<f32>) -> f32 {
+    let view = &view_bindings::view;
+    return (*view).mip_bias + held_level((*view).is_held, (*view).world_position, (*view).lod_view_world_position, place);
 }
 
 /// This is the standard 4x4 ordered dithering pattern from [1].

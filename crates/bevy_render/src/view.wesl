@@ -94,7 +94,20 @@ struct View {
     color_grading: ColorGrading,
     mip_bias: f32,
     frame_count: u32,
+    /// 1 for a camera whose levels of detail are those of another place, `lod_view_world_position`.
+    is_held: u32,
 };
+
+/// Nearest a place is counted from an eye, so that the level of its pictures stays finite.
+const LEAST_DISTANCE: f32 = 0.01;
+
+/// What is added to the level of a picture at `place` for it to stay the one picked from where the levels are held.
+fn held_level(is_held: u32, eye: vec3<f32>, held_at: vec3<f32>, place: vec3<f32>) -> f32 {
+    if is_held == 0u {
+        return 0.0;
+    }
+    return log2(max(distance(held_at, place), LEAST_DISTANCE) / max(distance(eye, place), LEAST_DISTANCE));
+}
 
 // -----------------
 // TO WORLD --------
