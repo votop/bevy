@@ -327,6 +327,13 @@ fn calculate_contact_shadow(
     return 1.0;
 }
 
+// How much of what the eye takes for light is red, green and blue.
+const LUMA: vec3<f32> = vec3(0.2126, 0.7152, 0.0722);
+// Roughness between which what a surface mirrors goes from the environment map to the irradiance volumes.
+const LOCAL_MIRROR: vec2<f32> = vec2(0.25, 0.5);
+// Roughness from which the light of the volumes is read once, for what is lit and what is mirrored.
+const MATT: f32 = 0.9;
+
 @if(!PREPASS_FRAGMENT)
 fn apply_pbr_lighting(
     in: pbr_types::PbrInput,
@@ -699,6 +706,9 @@ fn apply_pbr_lighting(
 
     var indirect_light = vec3(0.0f);
     var found_diffuse_indirect = false;
+    // Share of the diffuse indirect light that no irradiance volume gives.
+    var outside_volumes = 1.0;
+    var volume_light = vec4(0.0);
 
 @if(LIGHTMAP) {
     indirect_light += in.lightmap_light * diffuse_color;
@@ -708,13 +718,13 @@ fn apply_pbr_lighting(
     @if(IRRADIANCE_VOLUME)
     // Irradiance volume light (indirect)
     if (!found_diffuse_indirect) {
-        let irradiance_volume_light = irradiance_volume::irradiance_volume_light(
+        volume_light = irradiance_volume::irradiance_volume_light(
             in.world_position.xyz,
             in.N,
             &clusterable_object_index_ranges,
         );
-        indirect_light += irradiance_volume_light * diffuse_color * diffuse_occlusion;
-        found_diffuse_indirect = true;
+        indirect_light += volume_light.rgb * diffuse_color * diffuse_occlusion;
+        outside_volumes = 1.0 - volume_light.a;
     }
 
     // Environment map light (indirect)
@@ -744,9 +754,32 @@ fn apply_pbr_lighting(
         found_diffuse_indirect,
     );
 
-    indirect_light += environment_light.diffuse * diffuse_occlusion;
+    indirect_light += environment_light.diffuse * diffuse_occlusion * outside_volumes;
     if (!use_ssr) {
-        indirect_light += environment_light.specular * specular_occlusion;
+        // The volumes know what the environment map does not: how much of it reaches this place. A
+        // room must not mirror the open sky.
+        let open_light = dot(environment_light.diffuse / max(diffuse_color, vec3(0.001)), LUMA);
+        let reaches = saturate(dot(volume_light.rgb, LUMA) / max(open_light, 0.0001));
+        var mirrored = environment_light.specular * saturate(reaches + outside_volumes);
+        @if(IRRADIANCE_VOLUME) {
+            // A rough surface mirrors a blur of what is around it, and the volumes hold that blur: the
+            // sky alone turns what stands in the shade of a house blue.
+            let local = volume_light.a * smoothstep(LOCAL_MIRROR.x, LOCAL_MIRROR.y, perceptual_roughness);
+            if (local > 0.0) {
+                // What is quite matt mirrors all that is before it, which is the light it is lit by.
+                var around = volume_light;
+                if (perceptual_roughness < MATT) {
+                    around = irradiance_volume::irradiance_volume_light(
+                        in.world_position.xyz,
+                        environment_map::radiance_sample_direction(in.N, reflect(-in.V, in.N), roughness),
+                        &clusterable_object_index_ranges,
+                    );
+                }
+                let F_ab = lighting_input.F_ab;
+                mirrored = mix(mirrored, (F0 * F_ab.x + F_ab.y) * around.rgb, local);
+            }
+        }
+        indirect_light += mirrored * specular_occlusion;
     }
 }
 
@@ -758,7 +791,7 @@ fn apply_pbr_lighting(
     @else   // LIGHTMAP
     let enable_ambient = true;
     if (enable_ambient) {
-        indirect_light += ambient::ambient_light(in.world_position, in.N, in.V, NdotV, diffuse_color, F0, perceptual_roughness, diffuse_occlusion);
+        indirect_light += ambient::ambient_light(in.world_position, in.N, in.V, NdotV, diffuse_color, F0, perceptual_roughness, diffuse_occlusion) * outside_volumes;
     }
 
     // we'll use the specular component of the transmitted environment
