@@ -13,9 +13,9 @@ import package::render::mesh_view_types::LIGHT_PROBE_FLAG_HAS_SIGHT;
 
 @if(LIGHTMAP) import package::render::mesh_view_types::LIGHT_PROBE_FLAG_AFFECTS_LIGHTMAPPED_MESH_DIFFUSE;
 
-// See:
-// https://advances.realtimerendering.com/s2006/Mitchell-ShadingInValvesSourceEngine.pdf
-// Slide 28, "Ambient Cube Basis"
+/// See:
+/// https://advances.realtimerendering.com/s2006/Mitchell-ShadingInValvesSourceEngine.pdf
+/// Slide 28, "Ambient Cube Basis"
 //
 // Volumes may be nested, a fine one inside a coarse one: a fragment is lit by the finest that holds
 // it, which gives way to the next over its falloff. The last component is the share of the
@@ -93,7 +93,6 @@ const LEAST_NEARNESS: f32 = 0.01;
 
 // The light of the eight probes around a place, those a wall hides from it left out, and how much they
 // are to be believed: 0 where none of them sees it.
-@if(IRRADIANCE_VOLUMES_ARE_USABLE)
 fn sample_sighted_volume(volume: LightProbeQueryResult, world_position: vec3<f32>, N: vec3<f32>) -> vec4<f32> {
     @if(MULTIPLE_LIGHT_PROBES_IN_ARRAY)
     let irradiance_volume_texture = irradiance_volumes[volume.texture_index];
@@ -139,7 +138,6 @@ fn sample_sighted_volume(volume: LightProbeQueryResult, world_position: vec3<f32
     return vec4(light / max(total, 0.0001) * volume.intensity, saturate(total / LEAST_WEIGHT));
 }
 
-@if(IRRADIANCE_VOLUMES_ARE_USABLE)
 fn sample_irradiance_volume(volume: LightProbeQueryResult, world_position: vec3<f32>, N: vec3<f32>) -> vec3<f32> {
     @if(MULTIPLE_LIGHT_PROBES_IN_ARRAY)
     let irradiance_volume_texture = irradiance_volumes[volume.texture_index];
