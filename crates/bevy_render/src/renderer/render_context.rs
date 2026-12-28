@@ -261,6 +261,13 @@ impl<'w, 's> RenderContext<'w, 's> {
         self.state.command_encoder(self.system_name.as_str())
     }
 
+    /// Ends the current command encoder: what is recorded next goes to another one.
+    ///
+    /// Encoders are finished in parallel, so a system that records a lot is worth splitting.
+    pub fn split_encoder(&mut self) {
+        self.state.flush_encoder();
+    }
+
     /// Begins a tracked render pass with the given descriptor.
     pub fn begin_tracked_render_pass<'a>(
         &'a mut self,

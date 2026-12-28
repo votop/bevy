@@ -3028,6 +3028,8 @@ pub fn per_view_shadow_pass<const IS_LATE: bool>(
             &shadow_render_phases,
             &mut ctx,
         );
+        // Encoders are finished side by side: with one for every map, a single core writes them all.
+        ctx.split_encoder();
     }
 
     time_span.end(ctx.command_encoder());
