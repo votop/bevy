@@ -144,6 +144,8 @@ struct ClusterOffsetsAndCounts {
 const LIGHT_PROBE_FLAG_AFFECTS_LIGHTMAPPED_MESH_DIFFUSE: u32 = 1;
 /// Whether this light probe has parallax correction enabled.
 const LIGHT_PROBE_FLAG_PARALLAX_CORRECT:                 u32 = 2;
+/// Whether the irradiance volume keeps what its probes see (`probe_sight.wesl`).
+const LIGHT_PROBE_FLAG_HAS_SIGHT:                        u32 = 4;
 
 struct LightProbe {
     /// This is stored as the transpose in order to save space in this structure.

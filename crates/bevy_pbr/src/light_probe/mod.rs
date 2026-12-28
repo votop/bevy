@@ -240,6 +240,9 @@ bitflags! {
         /// See the comments in [`bevy_light::NoParallaxCorrection`] for more
         /// information.
         const ENABLE_PARALLAX_CORRECTION = 2;
+        /// Whether this irradiance volume keeps what its probes see: see
+        /// [`irradiance_volume::IrradianceVolumeSight`].
+        const HAS_SIGHT = 4;
     }
 }
 
@@ -373,6 +376,7 @@ pub trait LightProbeComponent: Send + Sync + Component + Sized {
 impl Plugin for LightProbePlugin {
     fn build(&self, app: &mut App) {
         load_shader_library!(app, "environment_map.wesl");
+        load_shader_library!(app, "probe_sight.wesl");
         load_shader_library!(app, "irradiance_volume.wesl");
 
         app.add_plugins((

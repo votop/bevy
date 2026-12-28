@@ -133,6 +133,7 @@
 //!
 //! [Why ambient cubes?]: #why-ambient-cubes
 
+use bevy_ecs::{component::Component, query::Has};
 use bevy_image::Image;
 use bevy_light::IrradianceVolume;
 use bevy_render::{
@@ -293,6 +294,17 @@ pub(crate) fn get_bind_group_layout_entries(
     ]
 }
 
+/// On an [`IrradianceVolume`] whose probes keep how far they see, for what a wall hides from them
+/// not to take their light.
+///
+/// Its texture is that of any irradiance volume of *(Rx, Ry, Rz)* probes, *Rz* even, followed in
+/// depth by 32 *Rz* more slices: for each probe, the mean distance to the first surface and the mean
+/// of its square in 64 directions, counted in spaces between probes. `probe_sight.wesl` says
+/// where. The fourth component of a side is negative for a probe that must not be used. The space
+/// between probes is the same along each axis, and the volume is not rotated.
+#[derive(Component, Clone, Copy, Debug, Default)]
+pub struct IrradianceVolumeSight;
+
 impl LightProbeComponent for IrradianceVolume {
     type AssetId = AssetId<Image>;
 
@@ -300,7 +312,7 @@ impl LightProbeComponent for IrradianceVolume {
     // here.
     type ViewLightProbeInfo = ();
 
-    type QueryData = ();
+    type QueryData = Has<IrradianceVolumeSight>;
 
     fn id(&self, image_assets: &RenderAssets<GpuImage>) -> Option<Self::AssetId> {
         if image_assets.get(&self.voxels).is_none() {
@@ -314,12 +326,14 @@ impl LightProbeComponent for IrradianceVolume {
         self.intensity
     }
 
-    fn flags(&self, _: &Self::QueryData) -> RenderLightProbeFlags {
-        if self.affects_lightmapped_meshes {
-            RenderLightProbeFlags::AFFECTS_LIGHTMAPPED_MESH_DIFFUSE
-        } else {
-            RenderLightProbeFlags::empty()
-        }
+    fn flags(&self, has_sight: &bool) -> RenderLightProbeFlags {
+        let mut flags = RenderLightProbeFlags::empty();
+        flags.set(
+            RenderLightProbeFlags::AFFECTS_LIGHTMAPPED_MESH_DIFFUSE,
+            self.affects_lightmapped_meshes,
+        );
+        flags.set(RenderLightProbeFlags::HAS_SIGHT, *has_sight);
+        flags
     }
 
     fn create_render_view_light_probes(
