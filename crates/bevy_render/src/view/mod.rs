@@ -786,6 +786,9 @@ pub struct ViewUniform {
     pub color_grading: ColorGradingUniform,
     pub mip_bias: f32,
     pub frame_count: u32,
+    /// 1 for a camera whose levels of detail are those of [`HeldLodOrigin`]. A shadow map measures from
+    /// another place too, but the level of its pictures is its own.
+    pub is_held: u32,
 }
 
 #[derive(Resource)]
@@ -1324,6 +1327,7 @@ pub fn prepare_view_uniforms(
                 lod_view_world_position,
                 color_grading: extracted_view.color_grading.clone().into(),
                 mip_bias: mip_bias.unwrap_or(&MipBias(0.0)).0,
+                is_held: u32::from(held.is_some() && extracted_camera.is_some()),
                 frame_count: frame_count.0,
             }),
         };

@@ -7,6 +7,7 @@ import package::{
         mesh_bindings::mesh,
         mesh_view_bindings::view,
         pbr_bindings,
+        pbr_functions::mip_bias_at,
         pbr_types,
     },
 };
@@ -80,7 +81,7 @@ fn prepass_sample_color_and_alpha_discard(in: VertexOutput) {
             texture,
             sampler_,
             uv,
-            view.mip_bias
+            mip_bias_at(in.world_position.xyz)
         );
     }
 }
