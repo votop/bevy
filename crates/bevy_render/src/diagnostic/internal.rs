@@ -8,7 +8,7 @@ use std::thread::{self, ThreadId};
 use bevy_diagnostic::{Diagnostic, DiagnosticMeasurement, DiagnosticPath, DiagnosticsStore};
 use bevy_ecs::resource::Resource;
 use bevy_ecs::system::{Res, ResMut};
-use bevy_platform::time::Instant;
+use bevy_platform::{collections::HashMap, time::Instant};
 use std::sync::Mutex;
 use wgpu::{
     Buffer, BufferDescriptor, BufferSize, BufferSlice, BufferUsages, CommandEncoder, ComputePass,
@@ -19,6 +19,9 @@ use wgpu::{
 use crate::renderer::{wgpu_wrapper, RenderAdapterInfo, RenderDevice, RenderQueue};
 
 use super::RecordDiagnostics;
+
+/// The first component of every path recorded here.
+const RENDER_DIAGNOSTICS_ROOT: &str = "render";
 
 // buffer offset must be divisible by 256, so this constant must be divisible by 32 (=256/8)
 const MAX_TIMESTAMP_QUERIES: u32 = 256;
@@ -514,7 +517,7 @@ impl FrameData {
 
     fn diagnostic_path(&self, range: &Range<usize>, field: &str) -> DiagnosticPath {
         DiagnosticPath::from_components(
-            core::iter::once("render")
+            core::iter::once(RENDER_DIAGNOSTICS_ROOT)
                 .chain(self.path_components[range.clone()].iter().map(|v| &**v))
                 .chain(core::iter::once(field)),
         )
@@ -540,7 +543,7 @@ impl FrameData {
                 let buffer = buffer.get_mapped_range(..).unwrap();
                 diagnostics.push(RenderDiagnostic {
                     path: DiagnosticPath::from_components(
-                        core::iter::once("render")
+                        core::iter::once(RENDER_DIAGNOSTICS_ROOT)
                             .chain(core::iter::once(diagnostic_path.as_ref())),
                     ),
                     suffix: "",
@@ -682,7 +685,8 @@ impl FrameData {
             let buffer = buffer.get_mapped_range(..).unwrap();
             diagnostics.push(RenderDiagnostic {
                 path: DiagnosticPath::from_components(
-                    core::iter::once("render").chain(core::iter::once(diagnostic_path.as_ref())),
+                    core::iter::once(RENDER_DIAGNOSTICS_ROOT)
+                        .chain(core::iter::once(diagnostic_path.as_ref())),
                 ),
                 suffix: "",
                 value: if is_f32 {
@@ -724,25 +728,41 @@ pub struct RenderDiagnostic {
 pub struct RenderDiagnosticsMutex(pub(crate) Arc<Mutex<Option<RenderDiagnostics>>>);
 
 /// Updates render diagnostics measurements.
+///
+/// Each diagnostic gets one measurement per frame: the sum of the spans recorded under its path, or
+/// zero when the frame has none. A pass that runs once per view or once per shadow phase is then
+/// told in full, and one that was switched off no longer counts.
 pub fn sync_diagnostics(mutex: Res<RenderDiagnosticsMutex>, mut store: ResMut<DiagnosticsStore>) {
     let Some(diagnostics) = mutex.0.lock().ok().and_then(|mut v| v.take()) else {
         return;
     };
 
-    let time = Instant::now();
-
     for diagnostic in &diagnostics.0 {
         if store.get(&diagnostic.path).is_none() {
             store.add(Diagnostic::new(diagnostic.path.clone()).with_suffix(diagnostic.suffix));
         }
+    }
 
-        store
-            .get_mut(&diagnostic.path)
-            .unwrap()
-            .add_measurement(DiagnosticMeasurement {
-                time,
-                value: diagnostic.value,
-            });
+    let time = Instant::now();
+    let totals = diagnostics.totals();
+
+    for diagnostic in store.iter_mut() {
+        let path = diagnostic.path();
+        if path.components().next() != Some(RENDER_DIAGNOSTICS_ROOT) {
+            continue;
+        }
+        let value = totals.get(path).copied().unwrap_or_default();
+        diagnostic.add_measurement(DiagnosticMeasurement { time, value });
+    }
+}
+
+impl RenderDiagnostics {
+    fn totals(&self) -> HashMap<&DiagnosticPath, f64> {
+        let mut totals = HashMap::default();
+        for diagnostic in &self.0 {
+            *totals.entry(&diagnostic.path).or_default() += diagnostic.value;
+        }
+        totals
     }
 }
 
@@ -817,4 +837,46 @@ impl Pass for ComputePass<'_> {
 pub enum PassKind {
     Render,
     Compute,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bevy_app::{App, Update};
+
+    fn frame(app: &mut App, spans: &[(&'static str, f64)]) {
+        let spans = spans.iter().map(|(path, value)| RenderDiagnostic {
+            path: DiagnosticPath::new(*path),
+            suffix: "ms",
+            value: *value,
+        });
+        let mutex = app.world().resource::<RenderDiagnosticsMutex>();
+        *mutex.0.lock().unwrap() = Some(RenderDiagnostics(spans.collect()));
+        app.update();
+    }
+
+    fn measured(app: &App, path: &'static str) -> Vec<f64> {
+        let store = app.world().resource::<DiagnosticsStore>();
+        let diagnostic = store.get(&DiagnosticPath::new(path)).unwrap();
+        diagnostic.values().copied().collect()
+    }
+
+    #[test]
+    fn a_frame_gives_one_measurement_whatever_the_spans_of_a_pass() {
+        let mut app = App::new();
+        app.init_resource::<DiagnosticsStore>()
+            .init_resource::<RenderDiagnosticsMutex>()
+            .add_systems(Update, sync_diagnostics);
+        let shadows = "render/shadows/elapsed_gpu";
+        let other = DiagnosticPath::const_new("fps");
+        app.world_mut()
+            .resource_mut::<DiagnosticsStore>()
+            .add(Diagnostic::new(other));
+
+        frame(&mut app, &[(shadows, 2.0), (shadows, 3.0)]);
+        frame(&mut app, &[("render/sky/elapsed_gpu", 1.0)]);
+
+        assert_eq!(measured(&app, shadows), [5.0, 0.0]);
+        assert!(measured(&app, "fps").is_empty());
+    }
 }
