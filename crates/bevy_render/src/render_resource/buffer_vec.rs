@@ -45,6 +45,8 @@ pub struct RawBufferVec<T: NoUninit> {
     buffer_usage: BufferUsages,
     label: Option<String>,
     changed: bool,
+    /// Whether the buffer on the GPU holds the values as they are.
+    is_written: bool,
 }
 
 impl<T: NoUninit> RawBufferVec<T> {
@@ -58,6 +60,7 @@ impl<T: NoUninit> RawBufferVec<T> {
             buffer_usage,
             label: None,
             changed: false,
+            is_written: false,
         }
     }
 
@@ -97,11 +100,14 @@ impl<T: NoUninit> RawBufferVec<T> {
     pub fn push(&mut self, value: T) -> usize {
         let index = self.values.len();
         self.values.push(value);
+        self.is_written = false;
         index
     }
 
     pub fn append(&mut self, other: &mut RawBufferVec<T>) {
         self.values.append(&mut other.values);
+        self.is_written = false;
+        other.is_written = false;
     }
 
     /// Returns the value at the given index.
@@ -113,6 +119,7 @@ impl<T: NoUninit> RawBufferVec<T> {
     ///
     /// The index must be less than [`RawBufferVec::len`].
     pub fn set(&mut self, index: u32, value: T) {
+        self.is_written = false;
         self.values[index as usize] = value;
     }
 
@@ -164,6 +171,7 @@ impl<T: NoUninit> RawBufferVec<T> {
                 mapped_at_creation: false,
             }));
             self.changed = false;
+            self.is_written = false;
         }
     }
 
@@ -181,6 +189,16 @@ impl<T: NoUninit> RawBufferVec<T> {
             let range = 0..self.item_size * self.values.len();
             let bytes: &[u8] = must_cast_slice(&self.values);
             queue.write_buffer(buffer, 0, &bytes[range]);
+            self.is_written = true;
+        }
+    }
+
+    /// Like [`Self::write_buffer`], but does nothing if no value changed since the last time.
+    ///
+    /// Only for a buffer that the GPU itself never writes to.
+    pub fn write_buffer_if_changed(&mut self, device: &RenderDevice, queue: &RenderQueue) {
+        if !self.is_written || self.changed {
+            self.write_buffer(device, queue);
         }
     }
 
@@ -216,20 +234,24 @@ impl<T: NoUninit> RawBufferVec<T> {
 
     /// Reduces the length of the buffer.
     pub fn truncate(&mut self, len: usize) {
+        self.is_written = false;
         self.values.truncate(len);
     }
 
     /// Removes all elements from the buffer.
     pub fn clear(&mut self) {
+        self.is_written = false;
         self.values.clear();
     }
 
     /// Removes and returns the last element in the buffer.
     pub fn pop(&mut self) -> Option<T> {
+        self.is_written = false;
         self.values.pop()
     }
 
     pub fn swap_remove(&mut self, index: usize) -> T {
+        self.is_written = false;
         self.values.swap_remove(index)
     }
 
@@ -238,6 +260,7 @@ impl<T: NoUninit> RawBufferVec<T> {
     }
 
     pub fn values_mut(&mut self) -> &mut Vec<T> {
+        self.is_written = false;
         &mut self.values
     }
 }
@@ -247,6 +270,7 @@ where
     T: NoUninit + Default,
 {
     pub fn grow_set(&mut self, index: u32, value: T) {
+        self.is_written = false;
         self.values.reserve(index as usize + 1);
         while index as usize + 1 > self.len() {
             self.values.push(T::default());
@@ -258,6 +282,7 @@ where
 impl<T: NoUninit> Extend<T> for RawBufferVec<T> {
     #[inline]
     fn extend<I: IntoIterator<Item = T>>(&mut self, iter: I) {
+        self.is_written = false;
         self.values.extend(iter);
     }
 }

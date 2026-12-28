@@ -1385,7 +1385,7 @@ pub struct SceneUnpackingBuffersKey {
 
 /// The index of the metadata corresponding to one bin unpacking job in the
 /// [`SceneUnpackingBuffers::bin_unpacking_metadata`] buffer.
-#[derive(Clone, Copy, Debug, Deref, DerefMut)]
+#[derive(Clone, Copy, Debug, PartialEq, Deref, DerefMut)]
 pub struct BinUnpackingMetadataIndex(pub NonMaxU32);
 
 impl BinUnpackingMetadataIndex {
@@ -1399,7 +1399,7 @@ impl BinUnpackingMetadataIndex {
 
 /// The index of the metadata corresponding to one uniform allocation job in the
 /// [`SceneUnpackingBuffers::uniform_allocation_metadata`] buffer.
-#[derive(Clone, Copy, Deref, DerefMut)]
+#[derive(Clone, Copy, PartialEq, Deref, DerefMut)]
 pub struct UniformAllocationMetadataIndex(pub NonMaxU32);
 
 impl UniformAllocationMetadataIndex {
@@ -2947,11 +2947,11 @@ pub fn write_binned_instance_buffers<BPI, GFBD>(
             batch_set
                 .gpu_buffers
                 .render_binned_mesh_instance_buffer
-                .write_buffer(&render_device, &render_queue);
+                .write_buffer_if_changed(&render_device, &render_queue);
             batch_set
                 .gpu_buffers
                 .bin_metadata_buffer
-                .write_buffer(&render_device, &render_queue);
+                .write_buffer_if_changed(&render_device, &render_queue);
             batch_set
                 .gpu_buffers
                 .fan_buffer
@@ -2959,7 +2959,7 @@ pub fn write_binned_instance_buffers<BPI, GFBD>(
             batch_set
                 .gpu_buffers
                 .bin_index_to_bin_metadata_index_buffer
-                .write_buffer(&render_device, &render_queue);
+                .write_buffer_if_changed(&render_device, &render_queue);
 
             let (
                 Some(render_bin_entry_buffer),
