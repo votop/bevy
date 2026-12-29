@@ -2711,7 +2711,8 @@ impl Mesh {
             .as_ref_option()?
             .and_then(|attrs| attrs.get(&Self::ATTRIBUTE_POSITION.id))
         {
-            self.final_aabb = Self::compute_aabb(values);
+            // Compressed positions are told from this very box, which they no longer give.
+            self.final_aabb = Self::compute_aabb(values).or(self.final_aabb);
         }
         Ok(Self {
             attributes,
@@ -3604,6 +3605,23 @@ mod tests {
         mesh = mesh.take_gpu_data().unwrap();
         assert_eq!(
             mesh.final_aabb,
+            Some(Aabb3d::from_min_max([-1., -1., 0.], [-0.5, 0., 0.]))
+        );
+    }
+
+    #[test]
+    fn take_gpu_data_keeps_the_aabb_of_compressed_positions() {
+        let mut mesh = Mesh::new(
+            PrimitiveTopology::TriangleList,
+            RenderAssetUsages::RENDER_WORLD,
+        )
+        .with_inserted_attribute(
+            Mesh::ATTRIBUTE_POSITION,
+            vec![[-1., -1., 0.], [-0.5, 0., 0.], [-1., 0., 0.]],
+        );
+        mesh.compress_positions().unwrap();
+        assert_eq!(
+            mesh.take_gpu_data().unwrap().final_aabb,
             Some(Aabb3d::from_min_max([-1., -1., 0.], [-0.5, 0., 0.]))
         );
     }
