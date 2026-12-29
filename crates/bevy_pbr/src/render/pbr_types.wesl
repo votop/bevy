@@ -55,6 +55,9 @@ const STANDARD_MATERIAL_FLAGS_ANISOTROPY_TEXTURE_BIT: u32            = 1u << 17u
 const STANDARD_MATERIAL_FLAGS_SPECULAR_TEXTURE_BIT: u32              = 1u << 18u;
 const STANDARD_MATERIAL_FLAGS_SPECULAR_TINT_TEXTURE_BIT: u32         = 1u << 19u;
 const STANDARD_MATERIAL_FLAGS_METALLIC_ROUGHNESS_RG_BIT: u32         = 1u << 20u;
+// Set by the shader of a material whose surface lets the light through, such as a leaf: lit from behind, the ray
+// of a contact shadow starts by crossing the surface itself, and takes it for what is in the way.
+const STANDARD_MATERIAL_FLAGS_NO_CONTACT_SHADOW_BIT: u32             = 1u << 21u;
 const STANDARD_MATERIAL_FLAGS_ALPHA_MODE_RESERVED_BITS: u32          = 7u << 29u; // (0b111u << 29u)
 const STANDARD_MATERIAL_FLAGS_ALPHA_MODE_OPAQUE: u32                 = 0u << 29u;
 const STANDARD_MATERIAL_FLAGS_ALPHA_MODE_MASK: u32                   = 1u << 29u;
