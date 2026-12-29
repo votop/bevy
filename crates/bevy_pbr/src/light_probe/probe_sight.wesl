@@ -18,6 +18,10 @@ const SIGHTED_DEPTH: u32 = 35u;
 const SIGHT_OFFSET: f32 = 0.22;
 // Least spread of the distances, in the same shares, for a probe not to be hidden by its own noise.
 const LEAST_SPREAD: f32 = 0.04;
+// What is left of a probe that sees nothing of a place. In a corner that none sees, the nearest ones are still
+// worth more than the next grid, whose probes may stand in the street: its light came out in white streaks along
+// the edges of a room, or none at all did, and the corner was black.
+const LEAST_CHANCE: f32 = 0.05;
 // Weight under which the probes in sight are too few to tell: what they give fades out.
 const LEAST_WEIGHT: f32 = 0.02;
 
@@ -46,7 +50,7 @@ fn sight_weight(to_probe: vec3<f32>, normal: vec3<f32>, seen: vec2<f32>) -> f32 
         let spread = max(abs(seen.y - seen.x * seen.x), LEAST_SPREAD * LEAST_SPREAD);
         let past = away - seen.x;
         let chance = spread / (spread + past * past);
-        weight *= chance * chance * chance;
+        weight *= max(chance * chance * chance, LEAST_CHANCE);
     }
     return weight;
 }
