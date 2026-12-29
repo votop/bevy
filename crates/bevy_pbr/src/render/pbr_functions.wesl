@@ -471,7 +471,8 @@ fn apply_pbr_lighting(
     @if(CONTACT_SHADOWS)
     let contact_shadow_steps = view_bindings::contact_shadows_settings.linear_steps;
     @if(CONTACT_SHADOWS)
-    let contact_shadow_enabled = contact_shadow_steps > 0u;
+    let contact_shadow_enabled = contact_shadow_steps > 0u &&
+        (in.material.flags & pbr_types::STANDARD_MATERIAL_FLAGS_NO_CONTACT_SHADOW_BIT) == 0u;
 
     // Point lights (direct)
     for (var i: u32 = clusterable_object_index_ranges.first_point_light_index_offset;
