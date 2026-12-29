@@ -2207,6 +2207,12 @@ pub fn prepare_preprocess_bind_groups(
     mut bin_unpacking_bind_groups: ResMut<BinUnpackingBindGroups>,
     mut uniform_allocation_bind_groups: ResMut<UniformAllocationBindGroups>,
 ) {
+    // Take the old bind groups out, since they may refer to stale metadata. Those
+    // that still hold are put back below.
+    let mut last_bin_unpacking_bind_groups = core::mem::take(&mut *bin_unpacking_bind_groups);
+    let mut last_uniform_allocation_bind_groups =
+        core::mem::take(&mut *uniform_allocation_bind_groups);
+
     // Grab the `BatchedInstanceBuffers`.
     let BatchedInstanceBuffers {
         current_input_buffer: current_input_buffer_vec,
@@ -2341,6 +2347,7 @@ pub fn prepare_preprocess_bind_groups(
     for (_, view) in &views {
         create_bin_unpacking_bind_groups(
             &mut bin_unpacking_bind_groups,
+            &mut last_bin_unpacking_bind_groups,
             &render_device,
             &pipeline_cache,
             &pipelines,
@@ -2351,6 +2358,7 @@ pub fn prepare_preprocess_bind_groups(
         );
         create_uniform_allocation_bind_groups(
             &mut uniform_allocation_bind_groups,
+            &mut last_uniform_allocation_bind_groups,
             &render_device,
             &pipeline_cache,
             &pipelines,
@@ -3313,6 +3321,7 @@ fn create_build_indirect_parameters_bind_groups(
 /// phases for a single view.
 fn create_bin_unpacking_bind_groups(
     bin_unpacking_bind_groups: &mut BinUnpackingBindGroups,
+    last_bin_unpacking_bind_groups: &mut BinUnpackingBindGroups,
     render_device: &RenderDevice,
     pipeline_cache: &PipelineCache,
     preprocess_pipelines: &PreprocessPipelines,
@@ -3366,7 +3375,7 @@ fn create_bin_unpacking_bind_groups(
             phase: *phase_type_id,
             view: *view_entity,
         };
-        let last = bin_unpacking_bind_groups.remove(&key);
+        let last = last_bin_unpacking_bind_groups.remove(&key);
         bin_unpacking_bind_groups.insert(
             key,
             ViewPhaseBinUnpackingBindGroups {
@@ -3490,6 +3499,7 @@ fn create_bin_unpacking_bind_group(
 /// the phases for a single view.
 fn create_uniform_allocation_bind_groups(
     uniform_allocation_bind_groups: &mut UniformAllocationBindGroups,
+    last_uniform_allocation_bind_groups: &mut UniformAllocationBindGroups,
     render_device: &RenderDevice,
     pipeline_cache: &PipelineCache,
     preprocess_pipelines: &PreprocessPipelines,
@@ -3519,7 +3529,7 @@ fn create_uniform_allocation_bind_groups(
             phase: *phase_type_id,
             view: *view_entity,
         };
-        let last = uniform_allocation_bind_groups.remove(&key);
+        let last = last_uniform_allocation_bind_groups.remove(&key);
         uniform_allocation_bind_groups.insert(
             key,
             ViewPhaseUniformAllocationBindGroups {
