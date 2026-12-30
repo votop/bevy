@@ -1156,27 +1156,67 @@ where
         world: &'w World,
         view: Entity,
     ) -> Result<(), DrawError> {
-        {
-            let draw_functions = world.resource::<DrawFunctions<BPI>>();
-            let mut draw_functions = draw_functions.write();
-            draw_functions.prepare(world);
-            // Make sure to drop the reader-writer lock here to avoid recursive
-            // locks.
-        }
+        self.render_batch_sets(render_pass, world, view, 0..self.batch_set_count())?;
+        self.render_rest(render_pass, world, view)
+    }
 
-        self.render_batchable_meshes(render_pass, world, view)?;
+    /// How many batch sets this phase draws with multidraw, each with a command of its own.
+    pub fn batch_set_count(&self) -> usize {
+        match self.batch_sets {
+            BinnedRenderPhaseBatchSets::MultidrawIndirect(ref batch_sets) => batch_sets.len(),
+            _ => 0,
+        }
+    }
+
+    /// Renders some of the batch sets, of [`Self::batch_set_count`].
+    ///
+    /// A phase with many of them can be shared out among several command encoders, which are finished in parallel. In order,
+    /// and with [`Self::render_rest`] last, they draw what [`Self::render`] does.
+    pub fn render_batch_sets<'w>(
+        &self,
+        render_pass: &mut TrackedRenderPass<'w>,
+        world: &'w World,
+        view: Entity,
+        batch_sets: Range<usize>,
+    ) -> Result<(), DrawError> {
+        if batch_sets.is_empty() {
+            return Ok(());
+        }
+        self.prepare_draw_functions(world);
+        self.render_batchable_meshes(render_pass, world, view, batch_sets)
+    }
+
+    /// Renders all that is not in the batch sets of [`Self::render_batch_sets`].
+    pub fn render_rest<'w>(
+        &self,
+        render_pass: &mut TrackedRenderPass<'w>,
+        world: &'w World,
+        view: Entity,
+    ) -> Result<(), DrawError> {
+        self.prepare_draw_functions(world);
+        if self.batch_set_count() == 0 {
+            self.render_batchable_meshes(render_pass, world, view, 0..0)?;
+        }
         self.render_unbatchable_meshes(render_pass, world, view)?;
         self.render_non_meshes(render_pass, world, view)?;
 
         Ok(())
     }
 
-    /// Renders all batchable meshes queued in this phase.
+    fn prepare_draw_functions(&self, world: &World) {
+        // The lock is given back at the end, for what draws takes it again.
+        let draw_functions = world.resource::<DrawFunctions<BPI>>();
+        draw_functions.write().prepare(world);
+    }
+
+    /// Renders the batchable meshes queued in this phase. `shared` tells which of the batch sets; without multidraw it
+    /// means nothing.
     fn render_batchable_meshes<'w>(
         &self,
         render_pass: &mut TrackedRenderPass<'w>,
         world: &'w World,
         view: Entity,
+        shared: Range<usize>,
     ) -> Result<(), DrawError> {
         let draw_functions = world.resource::<DrawFunctions<BPI>>();
         let mut draw_functions = draw_functions.write();
@@ -1250,6 +1290,8 @@ where
                             .map(|(batch_set_key, _)| batch_set_key),
                     )
                     .zip(batch_sets.iter())
+                    .take(shared.end)
+                    .skip(shared.start)
                 {
                     let batch = &batch_set.first_batch;
 
