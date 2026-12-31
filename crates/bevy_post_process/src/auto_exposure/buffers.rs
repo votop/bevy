@@ -22,20 +22,17 @@ pub(super) struct AutoExposureBuffer {
 #[derive(Resource)]
 pub(super) struct ExtractedStateBuffers {
     changed: Vec<(Entity, AutoExposure)>,
-    removed: Vec<Entity>,
 }
 
 pub(super) fn extract_buffers(
     mut commands: Commands,
     changed: Extract<Query<(RenderEntity, &AutoExposure), Changed<AutoExposure>>>,
-    mut removed: Extract<RemovedComponents<AutoExposure>>,
 ) {
     commands.insert_resource(ExtractedStateBuffers {
         changed: changed
             .iter()
             .map(|(entity, settings)| (entity, settings.clone()))
             .collect(),
-        removed: removed.read().collect(),
     });
 }
 
@@ -80,8 +77,39 @@ pub(super) fn prepare_buffers(
             }
         }
     }
+}
 
-    for entity in extracted.removed.drain(..) {
-        buffers.buffers.remove(&entity);
+/// Drops the buffers of the views that no longer have an [`AutoExposure`], without which the exposure
+/// of a view is left alone.
+pub(super) fn remove_unused_buffers(
+    views: Query<(), With<AutoExposure>>,
+    mut buffers: ResMut<AutoExposureBuffers>,
+) {
+    buffers.buffers.retain(|entity, _| views.contains(*entity));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bevy_ecs::system::RunSystemOnce;
+
+    #[test]
+    fn a_view_without_auto_exposure_has_no_buffers() {
+        let mut world = World::new();
+        world.init_resource::<AutoExposureBuffers>();
+        let views = [(); 2].map(|()| world.spawn(AutoExposure::default()).id());
+        for view in views {
+            let buffer = AutoExposureBuffer {
+                state: StorageBuffer::from(0.0),
+                settings: UniformBuffer::from(AutoExposureUniform::default()),
+            };
+            let mut buffers = world.resource_mut::<AutoExposureBuffers>();
+            buffers.buffers.insert(view, buffer);
+        }
+        world.entity_mut(views[0]).remove::<AutoExposure>();
+        world.run_system_once(remove_unused_buffers).unwrap();
+        let buffers = world.resource::<AutoExposureBuffers>();
+        assert!(!buffers.buffers.contains_key(&views[0]));
+        assert!(buffers.buffers.contains_key(&views[1]));
     }
 }

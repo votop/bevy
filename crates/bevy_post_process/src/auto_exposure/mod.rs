@@ -21,7 +21,7 @@ mod compensation_curve;
 mod pipeline;
 mod settings;
 
-use buffers::{extract_buffers, prepare_buffers, AutoExposureBuffers};
+use buffers::{extract_buffers, prepare_buffers, remove_unused_buffers, AutoExposureBuffers};
 pub use compensation_curve::{AutoExposureCompensationCurve, AutoExposureCompensationCurveError};
 use pipeline::{AutoExposurePass, AutoExposurePipeline, ViewAutoExposurePipeline};
 pub use settings::AutoExposure;
@@ -73,7 +73,7 @@ impl Plugin for AutoExposurePlugin {
             .add_systems(
                 Render,
                 (
-                    prepare_buffers.in_set(RenderSystems::Prepare),
+                    (remove_unused_buffers, prepare_buffers).in_set(RenderSystems::Prepare),
                     queue_view_auto_exposure_pipelines.in_set(RenderSystems::Queue),
                 ),
             )

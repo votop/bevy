@@ -27,7 +27,7 @@ pub struct ViewAutoExposurePipeline {
     pub metering_mask: Handle<Image>,
 }
 
-#[derive(ShaderType, Clone, Copy)]
+#[derive(ShaderType, Clone, Copy, Default)]
 pub struct AutoExposureUniform {
     pub(super) min_log_lum: f32,
     pub(super) inv_log_lum_range: f32,
