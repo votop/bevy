@@ -20,10 +20,14 @@ import package::render::mesh_view_types::LIGHT_PROBE_FLAG_HAS_SIGHT;
 // Volumes may be nested, a fine one inside a coarse one: a fragment is lit by the finest that holds
 // it, which gives way to the next over its falloff. The last component is the share of the
 // light that the volumes give, under 1 where the fragment is near the edge of the last.
+//
+// `N` is the side the surface faces, which tells the probes that see it; `way` is where the light
+// is asked from: the same for what is lit, another for what is mirrored.
 @if(IRRADIANCE_VOLUMES_ARE_USABLE)
 fn irradiance_volume_light(
     world_position: vec3<f32>,
     N: vec3<f32>,
+    way: vec3<f32>,
     clusterable_object_index_ranges: ptr<function, ClusterableObjectIndexRanges>,
 ) -> vec4<f32> {
     var irradiance = vec3(0.0);
@@ -67,11 +71,11 @@ fn irradiance_volume_light(
         let share = saturate(finest.weight) * remaining;
         outside *= 1.0 - saturate(finest.weight);
         if ((finest.flags & LIGHT_PROBE_FLAG_HAS_SIGHT) != 0u) {
-            let seen = sample_sighted_volume(finest, world_position, N);
+            let seen = sample_sighted_volume(finest, world_position, N, way);
             irradiance += seen.rgb * share * seen.a;
             remaining -= share * seen.a;
         } else {
-            irradiance += sample_irradiance_volume(finest, world_position, N) * share;
+            irradiance += sample_irradiance_volume(finest, world_position, N, way) * share;
             remaining -= share;
         }
     }
@@ -95,7 +99,7 @@ const LEAST_NEARNESS: f32 = 0.01;
 // The light of the eight probes around a place, those a wall hides from it left out, and how much they
 // are to be believed: 0 where every one of them is inside a wall.
 @if(IRRADIANCE_VOLUMES_ARE_USABLE)
-fn sample_sighted_volume(volume: LightProbeQueryResult, world_position: vec3<f32>, N: vec3<f32>) -> vec4<f32> {
+fn sample_sighted_volume(volume: LightProbeQueryResult, world_position: vec3<f32>, N: vec3<f32>, way: vec3<f32>) -> vec4<f32> {
     @if(MULTIPLE_LIGHT_PROBES_IN_ARRAY)
     let irradiance_volume_texture = irradiance_volumes[volume.texture_index];
     @else
@@ -106,9 +110,9 @@ fn sample_sighted_volume(volume: LightProbeQueryResult, world_position: vec3<f32
     let place = (unit_pos + 0.5) * vec3<f32>(probes) - 0.5 + N * SIGHT_OFFSET;
     let first = clamp(floor(place), vec3(0.0), vec3<f32>(probes) - 2.0);
     let near = saturate(place - first);
-    // Which half of each pair of sides faces the surface: the bottom one is the negative part.
-    let sides = select(vec3(0u), vec3(probes.y), N < vec3(0.0));
-    let NN = N * N;
+    // Which half of each pair of sides is asked: the bottom one is the negative part.
+    let sides = select(vec3(0u), vec3(probes.y), way < vec3(0.0));
+    let shares_of_sides = way * way;
 
     let chance = fract(sin(vec2(dot(world_position, vec3(127.1, 311.7, 74.7)), dot(world_position, vec3(269.5, 183.3, 246.1)))) * 43758.5453);
     var told = Told(vec4(0.0), vec4(0.0));
@@ -132,7 +136,7 @@ fn sample_sighted_volume(volume: LightProbeQueryResult, world_position: vec3<f32
         let square = vec2<u32>(sight_place(normalize(-to_probe + vec3(0.0, 0.00001, 0.0))) + chance);
         let seen = textureLoad(irradiance_volume_texture, sight_texel(probes, probe, square), 0).rg;
 
-        let light = x.rgb * NN.x + y.rgb * NN.y + z.rgb * NN.z;
+        let light = x.rgb * shares_of_sides.x + y.rgb * shares_of_sides.y + z.rgb * shares_of_sides.z;
         hear_probe(&told, light, nearness, to_probe, N, seen);
     }
     let light = told_light(told);
@@ -140,7 +144,7 @@ fn sample_sighted_volume(volume: LightProbeQueryResult, world_position: vec3<f32
 }
 
 @if(IRRADIANCE_VOLUMES_ARE_USABLE)
-fn sample_irradiance_volume(volume: LightProbeQueryResult, world_position: vec3<f32>, N: vec3<f32>) -> vec3<f32> {
+fn sample_irradiance_volume(volume: LightProbeQueryResult, world_position: vec3<f32>, N: vec3<f32>, way: vec3<f32>) -> vec3<f32> {
     @if(MULTIPLE_LIGHT_PROBES_IN_ARRAY)
     let irradiance_volume_texture = irradiance_volumes[volume.texture_index];
     @else
@@ -157,7 +161,7 @@ fn sample_irradiance_volume(volume: LightProbeQueryResult, world_position: vec3<
 
     // The bottom half of each cube slice is the negative part, so choose it if applicable on each
     // slice.
-    let neg_offset = select(vec3(0.0f), vec3(0.5f), N < vec3(0.0f));
+    let neg_offset = select(vec3(0.0f), vec3(0.5f), way < vec3(0.0f));
 
     let uvw_x = uvw + vec3(0.0f, neg_offset.x, 0.0f);
     let uvw_y = uvw + vec3(0.0f, neg_offset.y, 1.0f / 3.0f);
@@ -168,6 +172,6 @@ fn sample_irradiance_volume(volume: LightProbeQueryResult, world_position: vec3<
     let rgb_z = textureSampleLevel(irradiance_volume_texture, irradiance_volume_sampler, uvw_z, 0.0).rgb;
 
     // Use Valve's formula to sample.
-    let NN = N * N;
-    return (rgb_x * NN.x + rgb_y * NN.y + rgb_z * NN.z) * volume.intensity;
+    let shares_of_sides = way * way;
+    return (rgb_x * shares_of_sides.x + rgb_y * shares_of_sides.y + rgb_z * shares_of_sides.z) * volume.intensity;
 }

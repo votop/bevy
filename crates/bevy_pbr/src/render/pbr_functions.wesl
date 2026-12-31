@@ -723,6 +723,7 @@ fn apply_pbr_lighting(
         volume_light = irradiance_volume::irradiance_volume_light(
             in.world_position.xyz,
             in.N,
+            in.N,
             &clusterable_object_index_ranges,
         );
         indirect_light += volume_light.rgb * diffuse_color * diffuse_occlusion;
@@ -773,6 +774,7 @@ fn apply_pbr_lighting(
                 if (perceptual_roughness < MATT) {
                     around = irradiance_volume::irradiance_volume_light(
                         in.world_position.xyz,
+                        in.N,
                         environment_map::radiance_sample_direction(in.N, reflect(-in.V, in.N), roughness),
                         &clusterable_object_index_ranges,
                     );
