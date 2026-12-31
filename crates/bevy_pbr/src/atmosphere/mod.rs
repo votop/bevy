@@ -42,7 +42,8 @@ pub mod resources;
 
 use bevy_app::{App, Plugin};
 use bevy_asset::{embedded_asset, AssetId};
-use bevy_camera::{Camera3d, Hdr};
+use bevy_camera::{Camera3d, ClearColor, ClearColorConfig, Hdr};
+use bevy_color::Color;
 use bevy_core_pipeline::{
     core_3d::{main_opaque_pass_3d, main_transparent_pass_3d},
     schedule::{Core3d, Core3dSystems},
@@ -52,17 +53,19 @@ use bevy_ecs::{
     entity::Entity,
     query::{Changed, With},
     schedule::IntoScheduleConfigs,
-    system::{Commands, Query},
+    system::{Commands, Query, Res},
 };
 use bevy_light::{atmosphere::ScatteringMedium, Atmosphere};
 use bevy_math::{Mat4, Quat, UVec2, UVec3, Vec3};
 use bevy_reflect::{std_traits::ReflectDefault, Reflect};
 use bevy_render::{
+    camera::ExtractedCamera,
     extract_component::{ExtractComponentPlugin, UniformComponentPlugin},
     render_resource::{DownlevelFlags, ShaderType, SpecializedRenderPipelines},
     renderer::RenderDevice,
     sync_component::{SyncComponent, SyncComponentPlugin},
     sync_world::RenderEntity,
+    view::prepare_view_targets,
     Extract, ExtractSchedule, RenderStartup,
 };
 use bevy_render::{
@@ -172,6 +175,9 @@ impl Plugin for AtmospherePlugin {
                 Render,
                 (
                     configure_camera_depth_usages.in_set(RenderSystems::PrepareViews),
+                    clear_atmosphere_to_black
+                        .in_set(RenderSystems::PrepareViews)
+                        .before(prepare_view_targets),
                     queue_render_sky_pipelines.in_set(RenderSystems::Queue),
                     prepare_atmosphere_textures.in_set(RenderSystems::PrepareResources),
                     prepare_probe_textures
@@ -417,6 +423,29 @@ fn configure_camera_depth_usages(
     }
 }
 
+/// Puts black behind the atmosphere of each camera that has no clear color of its own.
+///
+/// The sky is seen in front of what was drawn before it. The global [`ClearColor`] is a color of the screen
+/// and no light: seen through the air it is redder, and automatic exposure makes it bright at night.
+fn clear_atmosphere_to_black(
+    mut cameras: Query<&mut ExtractedCamera, With<ExtractedAtmosphere>>,
+    global: Res<ClearColor>,
+) {
+    for mut camera in &mut cameras {
+        camera.clear_color = behind_atmosphere(camera.clear_color, global.0);
+    }
+}
+
+fn behind_atmosphere(clear_color: ClearColorConfig, global: Color) -> ClearColorConfig {
+    match clear_color {
+        // The atmosphere leaves alpha as it is: a target that was transparent stays so.
+        ClearColorConfig::Default => {
+            ClearColorConfig::Custom(Color::BLACK.with_alpha(global.alpha()))
+        }
+        own => own,
+    }
+}
+
 /// Selects how the atmosphere is rendered. Choose based on scene scale and
 /// volumetric shadow quality, and based on performance needs.
 #[repr(u32)]
@@ -435,4 +464,29 @@ pub enum AtmosphereMode {
     /// Best for cinematic shots, planets seen from orbit, and scenes requiring
     /// accurate long-distance lighting.
     Raymarched = 1,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_default_clear_color_is_black_behind_the_atmosphere() {
+        let color = |clear_color| match behind_atmosphere(clear_color, Color::WHITE) {
+            ClearColorConfig::Custom(color) => Some(color),
+            _ => None,
+        };
+        assert_eq!(color(ClearColorConfig::Default), Some(Color::BLACK));
+        assert_eq!(
+            color(ClearColorConfig::Custom(Color::WHITE)),
+            Some(Color::WHITE)
+        );
+        assert_eq!(color(ClearColorConfig::None), None);
+    }
+
+    #[test]
+    fn a_transparent_target_stays_transparent_behind_the_atmosphere() {
+        let clear_color = behind_atmosphere(ClearColorConfig::Default, Color::NONE);
+        assert!(matches!(clear_color, ClearColorConfig::Custom(color) if color.alpha() == 0.0));
+    }
 }
