@@ -1,5 +1,8 @@
-use core::panic::AssertUnwindSafe;
-use std::panic::{catch_unwind, resume_unwind};
+use core::{future::poll_fn, panic::AssertUnwindSafe, task::Poll, time::Duration};
+use std::{
+    panic::{catch_unwind, resume_unwind},
+    time::Instant,
+};
 
 use async_channel::{Receiver, Sender};
 
@@ -12,7 +15,10 @@ use bevy_ecs::{
 };
 use bevy_tasks::ComputeTaskPool;
 
-use crate::RenderApp;
+use tracing::warn;
+use wgpu::PollType;
+
+use crate::{renderer::RenderDevice, RenderApp};
 
 /// A Label for the sub app that runs the parts of pipelined rendering that need to run on the main thread.
 ///
@@ -64,23 +70,86 @@ impl RenderAppChannels {
     }
 }
 
+impl RenderAppChannels {
+    /// Receives the `render_app` once the frame in flight is over, if there is one.
+    ///
+    /// A blocking receive would deadlock if the final render update has queued main-thread tasks. Pump their
+    /// executor while waiting, as `renderer_extract` does.
+    fn take_back(&mut self) -> Option<SubApp> {
+        if !core::mem::take(&mut self.render_app_in_render_thread) {
+            return None;
+        }
+        ComputeTaskPool::get()
+            .scope_with_executor(true, Some(&self.main_thread_executor.0), |scope| {
+                scope.spawn(async { self.render_to_app_receiver.recv().await.ok() });
+            })
+            .pop()
+            .flatten()
+    }
+
+    /// Receives the `render_app` if the frame in flight ends within `limit`.
+    fn take_back_within(&self, limit: Duration) -> Option<SubApp> {
+        if !self.render_app_in_render_thread {
+            return None;
+        }
+        let began = Instant::now();
+        let look = poll_fn(|context| {
+            if let Ok(render_app) = self.render_to_app_receiver.try_recv() {
+                return Poll::Ready(Some(render_app));
+            }
+            if began.elapsed() > limit {
+                return Poll::Ready(None);
+            }
+            std::thread::sleep(Duration::from_millis(1));
+            context.waker().wake_by_ref();
+            Poll::Pending
+        });
+        ComputeTaskPool::get()
+            .scope_with_executor(true, Some(&self.main_thread_executor.0), |scope| {
+                scope.spawn(look);
+            })
+            .pop()
+            .flatten()
+    }
+}
+
+/// Most time the last frame has to end, and then the graphics card, before the process ends all the same.
+///
+/// A frame takes a few milliseconds. A card that is lost, or a frame that is stuck, must not keep a program open.
+const LAST_FRAME_LIMIT: Duration = Duration::from_secs(1);
+
+/// Ends the frame in flight and waits for the graphics card, then leaves the render world as it is: the process ends.
+fn end_last_frame(world: &mut World) {
+    let Some(channels) = world.remove_resource::<RenderAppChannels>() else {
+        return;
+    };
+    match channels.take_back_within(LAST_FRAME_LIMIT) {
+        Some(render_app) => {
+            if let Some(device) = render_app.world().get_resource::<RenderDevice>()
+                && let Err(error) = device.poll(PollType::Wait {
+                    submission_index: None,
+                    timeout: Some(LAST_FRAME_LIMIT),
+                })
+            {
+                warn!("the graphics card did not finish the last frame: {error}");
+            }
+            core::mem::forget(render_app);
+        }
+        None if channels.render_app_in_render_thread => {
+            warn!("the last frame did not end: the program closes without it");
+        }
+        None => {}
+    }
+    // Its drop would wait for the render app without a limit.
+    core::mem::forget(channels);
+}
+
 impl Drop for RenderAppChannels {
     fn drop(&mut self) {
         if self.render_app_in_render_thread {
             // The render world's non-send data was initialized on the main thread,
             // so wait for the render app to return and drop it here.
-            //
-            // A blocking receive would deadlock if the final render update has queued
-            // main-thread tasks. Pump their executor while waiting, as renderer_extract does.
-            let result = catch_unwind(AssertUnwindSafe(|| {
-                ComputeTaskPool::get().scope_with_executor(
-                    true,
-                    Some(&self.main_thread_executor.0),
-                    |scope| {
-                        scope.spawn(async { self.render_to_app_receiver.recv().await.ok() });
-                    },
-                );
-            }));
+            let result = catch_unwind(AssertUnwindSafe(|| drop(self.take_back())));
 
             if let Err(payload) = result {
                 if std::thread::panicking() {
@@ -146,6 +215,7 @@ impl Plugin for PipelinedRenderingPlugin {
             return;
         }
         app.insert_resource(MainThreadExecutor::new());
+        app.add_exit_task(end_last_frame);
 
         let mut sub_app = SubApp::new();
         sub_app.set_extract(renderer_extract);
@@ -243,7 +313,6 @@ fn renderer_extract(app_world: &mut World, _world: &mut World) {
 mod tests {
     use super::*;
     use bevy_tasks::{block_on, TaskPool};
-    use core::time::Duration;
     use std::{
         sync::mpsc,
         thread::{self, JoinHandle, ThreadId},
@@ -307,6 +376,45 @@ mod tests {
         fn drop(&mut self) {
             panic!("render app drop panic");
         }
+    }
+
+    #[test]
+    fn leaving_waits_for_the_frame_in_flight_and_drops_nothing() {
+        run_on_main_thread(|| {
+            let (dropped_sender, dropped_receiver) = mpsc::channel();
+            let mut render_app = SubApp::new();
+            render_app
+                .world_mut()
+                .insert_non_send(NotifyOnDrop(dropped_sender));
+            let (channels, render_thread) = start_render_thread(render_app);
+            let mut world = World::new();
+            world.insert_resource(channels);
+
+            end_last_frame(&mut world);
+
+            render_thread.join().unwrap();
+            assert!(!world.contains_resource::<RenderAppChannels>());
+            assert!(dropped_receiver.try_recv().is_err());
+        });
+    }
+
+    #[test]
+    fn a_frame_that_never_ends_does_not_keep_the_program_open() {
+        run_on_main_thread(|| {
+            let (app_to_render_sender, _stuck) = async_channel::bounded::<SubApp>(1);
+            let (_never_used, render_to_app_receiver) = async_channel::bounded::<SubApp>(1);
+            let mut channels = RenderAppChannels::new(
+                app_to_render_sender,
+                render_to_app_receiver,
+                MainThreadExecutor::new(),
+            );
+            channels.send_blocking(SubApp::new());
+            let limit = Duration::from_millis(20);
+
+            assert!(channels.take_back_within(limit).is_none());
+
+            core::mem::forget(channels);
+        });
     }
 
     #[test]

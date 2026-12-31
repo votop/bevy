@@ -31,13 +31,13 @@ use winit::{
 };
 
 use bevy_window::{
-    AppLifecycle, CursorEntered, CursorLeft, CursorMoved, FileDragAndDrop, Ime, RequestRedraw,
-    Window, WindowBackendScaleFactorChanged, WindowCloseRequested, WindowDestroyed,
-    WindowEvent as BevyWindowEvent, WindowFocused, WindowMoved, WindowOccluded, WindowResized,
-    WindowScaleFactorChanged, WindowThemeChanged,
+    AppLifecycle, CursorEntered, CursorLeft, CursorMoved, FileDragAndDrop, Ime, RawHandleWrapper,
+    RawHandleWrapperHolder, RequestRedraw, Window, WindowBackendScaleFactorChanged,
+    WindowCloseRequested, WindowDestroyed, WindowEvent as BevyWindowEvent, WindowFocused,
+    WindowMoved, WindowOccluded, WindowResized, WindowScaleFactorChanged, WindowThemeChanged,
 };
 #[cfg(target_os = "android")]
-use bevy_window::{CursorOptions, PrimaryWindow, RawHandleWrapper};
+use bevy_window::{CursorOptions, PrimaryWindow};
 
 use crate::{
     accessibility::ACCESS_KIT_ADAPTERS,
@@ -523,8 +523,17 @@ impl ApplicationHandler<WinitUserEvent> for WinitAppRunnerState {
         // Prevents panic on macOS when exiting from exclusive fullscreen.
         WINIT_WINDOWS.with(|ww| ww.borrow_mut().windows.clear());
 
+        // The world holds them too. The rest of it stays as it is, for the runner to leave.
         let world = self.world_mut();
-        world.clear_all();
+        let windows: Vec<Entity> = world
+            .query_filtered::<Entity, With<Window>>()
+            .iter(world)
+            .collect();
+        for window in windows {
+            world
+                .entity_mut(window)
+                .remove::<(RawHandleWrapper, RawHandleWrapperHolder)>();
+        }
     }
 }
 
@@ -1028,6 +1037,8 @@ impl WinitAppRunnerState {
 ///
 /// Overriding the app's [runner](bevy_app::App::runner) while using `WinitPlugin` will bypass the
 /// `EventLoop`.
+///
+/// Its end is taken for that of the process: it [leaves](App::leave) the app, whose world is not dropped.
 pub fn winit_runner(mut app: App, event_loop: EventLoop<WinitUserEvent>) -> AppExit {
     if app.plugins_state() == PluginsState::Ready {
         app.finish();
@@ -1050,10 +1061,12 @@ pub fn winit_runner(mut app: App, event_loop: EventLoop<WinitUserEvent>) -> AppE
                 bevy_log::error!("winit event loop returned an error: {err}");
             }
             // If everything is working correctly then the event loop only exits after it's sent an exit code.
-            runner_state.app_exit.unwrap_or_else(|| {
+            let app_exit = runner_state.app_exit.take().unwrap_or_else(|| {
                 bevy_log::error!("Failed to receive an app exit code! This is a bug");
                 AppExit::error()
-            })
+            });
+            runner_state.app.leave();
+            app_exit
         }
     }
 }
