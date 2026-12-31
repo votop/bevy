@@ -1398,23 +1398,38 @@ impl Mesh {
 
         let vertex_size = self.get_vertex_size() as usize;
         let vertex_count = self.count_vertices();
-        // bundle into interleaved buffers
-        let mut attribute_offset = 0;
-        for attribute_data in mesh_attributes.values() {
-            let attribute_size = attribute_data.attribute.format.size() as usize;
-            let attributes_bytes = attribute_data.values.get_bytes();
-            for (vertex_index, attribute_bytes) in attributes_bytes
-                .chunks_exact(attribute_size)
-                .take(vertex_count)
-                .enumerate()
-            {
-                let offset = vertex_index * vertex_size + attribute_offset;
-                slice
-                    .slice(offset..offset + attribute_size)
-                    .copy_from_slice(attribute_bytes);
-            }
+        let attributes: Vec<(usize, &[u8])> = mesh_attributes
+            .values()
+            .map(|data| {
+                (
+                    data.attribute.format.size() as usize,
+                    data.values.get_bytes(),
+                )
+            })
+            .collect();
 
-            attribute_offset += attribute_size;
+        // The destination may be memory of the GPU, which is fast to write in order and very slow to write in
+        // scattered pieces: a few vertices at a time are interleaved aside, then copied in one go.
+        const VERTICES_AT_ONCE: usize = 256;
+        let mut interleaved = vec![0; VERTICES_AT_ONCE.min(vertex_count) * vertex_size];
+        for first in (0..vertex_count).step_by(VERTICES_AT_ONCE) {
+            let vertices = first..(first + VERTICES_AT_ONCE).min(vertex_count);
+            let interleaved = &mut interleaved[..vertices.len() * vertex_size];
+            let mut attribute_offset = 0;
+            for &(attribute_size, bytes) in &attributes {
+                let bytes = &bytes[vertices.start * attribute_size..vertices.end * attribute_size];
+                for (vertex, attribute) in interleaved
+                    .chunks_exact_mut(vertex_size)
+                    .zip(bytes.chunks_exact(attribute_size))
+                {
+                    vertex[attribute_offset..attribute_offset + attribute_size]
+                        .copy_from_slice(attribute);
+                }
+                attribute_offset += attribute_size;
+            }
+            slice
+                .slice(vertices.start * vertex_size..vertices.end * vertex_size)
+                .copy_from_slice(interleaved);
         }
     }
 
@@ -3256,6 +3271,25 @@ mod tests {
     use bevy_math::{Vec2, Vec3, Vec3A, Vec4};
     use bevy_shape::{Aabb2d, Aabb3d, Triangle3d};
     use bevy_transform::components::Transform;
+
+    #[test]
+    fn packed_vertices_are_interleaved_past_the_first_batch() {
+        let count = 600;
+        let positions: Vec<[f32; 3]> = (0..count).map(|i| [i as f32, 1.0, 2.0]).collect();
+        let uvs: Vec<[f32; 2]> = (0..count).map(|i| [-(i as f32), 0.5]).collect();
+        let mesh = Mesh::new(
+            PrimitiveTopology::TriangleList,
+            RenderAssetUsages::default(),
+        )
+        .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, positions)
+        .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, uvs);
+
+        let expected: Vec<u8> = (0..count)
+            .flat_map(|i| [i as f32, 1.0, 2.0, -(i as f32), 0.5])
+            .flat_map(f32::to_ne_bytes)
+            .collect();
+        assert_eq!(mesh.create_packed_vertex_buffer_data(), expected);
+    }
 
     #[test]
     #[should_panic]
