@@ -756,7 +756,9 @@ pub fn extract_lights(
         let mut extracted_cascades = EntityHashMap::default();
         let mut extracted_frusta = EntityHashMap::default();
 
-        if directional_light.shadow_maps_enabled {
+        let shadow_maps_enabled =
+            directional_light.shadow_maps_enabled && cascades_are_ready(cascades, visible_entities);
+        if shadow_maps_enabled {
             // Fetch or create the visible entities set for each cascade.
             let (
                 mut existing_extracted_shadow_map_visible_entities,
@@ -860,7 +862,7 @@ pub fn extract_lights(
             soft_shadow_size: directional_light.soft_shadow_size,
             #[cfg(not(feature = "experimental_pbr_pcss"))]
             soft_shadow_size: None,
-            shadow_maps_enabled: directional_light.shadow_maps_enabled,
+            shadow_maps_enabled,
             contact_shadows_enabled: directional_light.contact_shadows_enabled,
             shadow_depth_bias: directional_light.shadow_depth_bias,
             // The factor of SQRT_2 is for the worst-case diagonal offset
@@ -3087,6 +3089,19 @@ fn point_or_spot_light_to_clusterable(point_light: &ExtractedPointLight) -> Clus
     }
 }
 
+/// Whether the cascades of a directional light, and what each of them sees, were computed for the same
+/// views.
+///
+/// They are not when the shadow maps of the light were enabled after `PostUpdate`: it has no shadow map
+/// until the next frame then.
+fn cascades_are_ready(cascades: &Cascades, visible_entities: &CascadesVisibleEntities) -> bool {
+    !cascades.cascades.is_empty()
+        && cascades
+            .cascades
+            .keys()
+            .all(|view| visible_entities.entities.contains_key(view))
+}
+
 /// Returns the [`RenderShadowMapVisibleEntities`] table corresponding to the
 /// given [`LightEntity`].
 fn get_shadow_map_visible_entities<'w, 's: 'w>(
@@ -3205,5 +3220,18 @@ mod tests {
     #[test]
     fn hiding_spot_light_despawns_shadow_views() {
         hiding_light_despawns_shadow_views(SpotLight::default());
+    }
+
+    #[test]
+    fn a_light_whose_shadow_maps_were_enabled_late_has_no_cascades_yet() {
+        let view = Entity::from_raw_u32(1).unwrap();
+        let mut cascades = Cascades::default();
+        let mut visible_entities = CascadesVisibleEntities::default();
+        assert!(!cascades_are_ready(&cascades, &visible_entities));
+        // Those of the last time that it had a shadow.
+        cascades.cascades.insert(view, vec![Cascade::default()]);
+        assert!(!cascades_are_ready(&cascades, &visible_entities));
+        visible_entities.entities.insert(view, Vec::new());
+        assert!(cascades_are_ready(&cascades, &visible_entities));
     }
 }
