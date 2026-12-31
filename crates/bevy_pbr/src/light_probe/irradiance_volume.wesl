@@ -1,6 +1,6 @@
 import package::light_probe::{LightProbeQueryResult, light_probe_iterator_new, light_probe_iterator_next};
 import package::light_probe::probe_sight::{
-    LEAST_WEIGHT, SIGHTED_DEPTH, SIGHT_OFFSET, sight_place, sight_texel, sight_weight,
+    SIGHTED_DEPTH, SIGHT_OFFSET, Told, hear_probe, sight_place, sight_texel, told_light,
 };
 import package::render::mesh_view_bindings::{
     irradiance_volumes,
@@ -93,7 +93,7 @@ const NORMAL_OFFSET: f32 = 0.5;
 const LEAST_NEARNESS: f32 = 0.01;
 
 // The light of the eight probes around a place, those a wall hides from it left out, and how much they
-// are to be believed: 0 where none of them sees it.
+// are to be believed: 0 where every one of them is inside a wall.
 @if(IRRADIANCE_VOLUMES_ARE_USABLE)
 fn sample_sighted_volume(volume: LightProbeQueryResult, world_position: vec3<f32>, N: vec3<f32>) -> vec4<f32> {
     @if(MULTIPLE_LIGHT_PROBES_IN_ARRAY)
@@ -111,8 +111,7 @@ fn sample_sighted_volume(volume: LightProbeQueryResult, world_position: vec3<f32
     let NN = N * N;
 
     let chance = fract(sin(vec2(dot(world_position, vec3(127.1, 311.7, 74.7)), dot(world_position, vec3(269.5, 183.3, 246.1)))) * 43758.5453);
-    var light = vec3(0.0);
-    var total = 0.0;
+    var told = Told(vec4(0.0), vec4(0.0));
     for (var corner = 0u; corner < 8u; corner++) {
         let step = vec3(corner & 1u, (corner >> 1u) & 1u, corner >> 2u);
         let shares = mix(1.0 - near, near, vec3<f32>(step));
@@ -133,11 +132,11 @@ fn sample_sighted_volume(volume: LightProbeQueryResult, world_position: vec3<f32
         let square = vec2<u32>(sight_place(normalize(-to_probe + vec3(0.0, 0.00001, 0.0))) + chance);
         let seen = textureLoad(irradiance_volume_texture, sight_texel(probes, probe, square), 0).rg;
 
-        let weight = nearness * sight_weight(to_probe, N, seen);
-        light += (x.rgb * NN.x + y.rgb * NN.y + z.rgb * NN.z) * weight;
-        total += weight;
+        let light = x.rgb * NN.x + y.rgb * NN.y + z.rgb * NN.z;
+        hear_probe(&told, light, nearness, to_probe, N, seen);
     }
-    return vec4(light / max(total, 0.0001) * volume.intensity, saturate(total / LEAST_WEIGHT));
+    let light = told_light(told);
+    return vec4(light.rgb * volume.intensity, light.a);
 }
 
 @if(IRRADIANCE_VOLUMES_ARE_USABLE)
