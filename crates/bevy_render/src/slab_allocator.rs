@@ -13,7 +13,10 @@ use core::{
 };
 use nonmax::NonMaxU32;
 use offset_allocator::{Allocation, Allocator};
-use wgpu::{BufferDescriptor, BufferSize, BufferUsages, CommandEncoderDescriptor, WriteOnly};
+use wgpu::{
+    BufferDescriptor, BufferSize, BufferUsages, CommandEncoderDescriptor, QueueWriteBufferView,
+    WriteOnly,
+};
 
 use crate::{
     render_resource::Buffer,
@@ -1015,13 +1018,33 @@ where
         render_device: &RenderDevice,
         render_queue: &RenderQueue,
     ) {
+        if let Some(mut view) =
+            self.stage_element_data(key, len, &fill_data, render_device, render_queue)
+        {
+            fill_data(view.slice(..len));
+        }
+    }
+
+    /// Gives the memory that the data of the element with the given key is to be written to, so
+    /// that several elements can be filled on several threads.
+    ///
+    /// The data reaches the slab once the view is dropped. An element that has a slab of its own
+    /// is filled at once with `fill_data`, and nothing is returned.
+    pub fn stage_element_data(
+        &mut self,
+        key: &I::Key,
+        len: usize,
+        fill_data: impl Fn(WriteOnly<[u8]>),
+        render_device: &RenderDevice,
+        render_queue: &RenderQueue,
+    ) -> Option<QueueWriteBufferView> {
         let Some(slab_id) = self.key_to_slab.get(key) else {
             error!("Use-after-free: attempted to copy element data for an unallocated key");
-            return;
+            return None;
         };
         let Some(slab) = self.slabs.get_mut(slab_id) else {
             error!("Use-after-free: attempted to copy element data into a nonexistent slab");
-            return;
+            return None;
         };
 
         match *slab {
@@ -1030,29 +1053,27 @@ where
                     &general_slab.buffer,
                     general_slab.pending_allocations.remove(key),
                 ) else {
-                    return;
+                    return None;
                 };
 
                 let slot_size = general_slab.element_layout.slot_size();
 
                 // round up size to a multiple of the slot size to satisfy wgpu
                 // alignment requirements
-                if let Some(size) = BufferSize::new((len as u64).next_multiple_of(slot_size)) {
-                    // Write the data in.
-                    if let Some(mut buffer) = render_queue.write_buffer_with(
-                        buffer,
-                        allocated_range.allocation.offset as u64 * slot_size,
-                        size,
-                    ) {
-                        let slice = buffer.slice(..len);
-                        fill_data(slice);
-                    }
-                }
+                let view =
+                    BufferSize::new((len as u64).next_multiple_of(slot_size)).and_then(|size| {
+                        render_queue.write_buffer_with(
+                            buffer,
+                            allocated_range.allocation.offset as u64 * slot_size,
+                            size,
+                        )
+                    });
 
                 // Mark the allocation as resident.
                 general_slab
                     .resident_allocations
                     .insert(key.clone(), allocated_range);
+                view
             }
 
             Slab::LargeObject(ref mut large_object_slab) => {
@@ -1081,6 +1102,7 @@ where
                 }
                 buffer.unmap();
                 large_object_slab.buffer = Some(buffer);
+                None
             }
         }
     }
