@@ -16,6 +16,7 @@ use bevy_ecs::schedule::ScheduleLabel;
 use bevy_ecs::system::SystemChangeTick;
 use bevy_ecs::{
     entity::{EntityHashMap, EntityHashSet},
+    entity_disabling::Disabled,
     prelude::*,
     system::{SystemParam, SystemState},
 };
@@ -422,6 +423,20 @@ pub fn extract_lights(
             )>,
         >,
     >,
+    disabled_lights: Extract<
+        Query<
+            RenderEntity,
+            (
+                Added<Disabled>,
+                Or<(
+                    With<PointLight>,
+                    With<SpotLight>,
+                    With<DirectionalLight>,
+                    With<RectLight>,
+                )>,
+            ),
+        >,
+    >,
     visibility_extraction_system_param: VisibilityExtractionSystemParam,
     mut existing_render_shadow_map_visible_entities: Query<(
         Entity,
@@ -453,6 +468,19 @@ pub fn extract_lights(
     let point_light_texel_size = 2.0 / point_light_shadow_map.size as f32;
 
     all_lights_found.clear();
+
+    // The queries below never find a light that was disabled, visible or not: it would keep what was
+    // extracted of it and be drawn without the entities its shadow maps show.
+    for render_entity in &disabled_lights {
+        if let Ok(mut entity_commands) = commands.get_entity(render_entity) {
+            entity_commands.remove::<(
+                ExtractedPointLight,
+                PointAndSpotLightViewEntities,
+                ExtractedDirectionalLight,
+                ExtractedRectLight,
+            )>();
+        }
+    }
 
     for (
         main_entity,
@@ -3220,6 +3248,37 @@ mod tests {
     #[test]
     fn hiding_spot_light_despawns_shadow_views() {
         hiding_light_despawns_shadow_views(SpotLight::default());
+    }
+
+    #[test]
+    fn disabling_a_light_takes_it_out_of_the_render_world() {
+        let mut render_world = World::new();
+        let render_entity = render_world
+            .spawn(ExtractedRectLight {
+                color: LinearRgba::WHITE,
+                intensity: 1.0,
+                width: 1.0,
+                height: 1.0,
+                range: 1.0,
+                transform: GlobalTransform::IDENTITY,
+            })
+            .id();
+
+        let mut main_world = MainWorld::default();
+        main_world.init_resource::<PointLightShadowMap>();
+        main_world.init_resource::<DirectionalLightShadowMap>();
+        main_world.spawn((
+            RectLight::default(),
+            RenderEntity::from(render_entity),
+            Disabled,
+        ));
+        render_world.insert_resource(main_world);
+
+        render_world.run_system_once(extract_lights).unwrap();
+
+        assert!(!render_world
+            .entity(render_entity)
+            .contains::<ExtractedRectLight>());
     }
 
     #[test]
