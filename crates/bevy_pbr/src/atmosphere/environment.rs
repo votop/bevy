@@ -416,7 +416,7 @@ pub fn atmosphere_environment(
         } else {
             first_view
         };
-        if owner != Some(view_entity) || !state.take(lut_state.sky_revision()) {
+        if owner != Some(view_entity) || !state.take(lut_state.environment_revision()) {
             continue;
         }
         let command_encoder = ctx.command_encoder();

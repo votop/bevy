@@ -22,12 +22,40 @@ use super::{
 };
 use crate::{ExtractedDirectionalLight, GpuScatteringMedium};
 
-/// How far the local axes of the atmosphere may turn before the sky is computed again, as a
-/// difference between unit vectors.
+/// How far the inputs of the sky may be from those it was last computed from.
 ///
-/// This is a few meters of movement on a planet the size of the Earth. It is much less than one texel
-/// of the sky-view lookup table, but more than the rounding errors of a camera that moves.
-const AXES_TOLERANCE: f32 = 1.0e-6;
+/// A camera that walks changes its height at each frame, and the hour of a day turns the sun at each
+/// frame, by far less than one can see.
+struct SkyTolerance {
+    /// Change of the distance to the center of the planet, in meters.
+    radius: f32,
+    /// Difference between the unit vectors of the local axes, which turn as the camera moves over the
+    /// planet. On the Earth, `1.0e-6` is about six meters.
+    axes: f32,
+    /// Angle that a light may turn, in radians.
+    direction: f32,
+    /// Share of the illuminance of a light.
+    illuminance: f32,
+}
+
+/// For the sky-view lookup table, which is seen as it is: less than a step of an 8-bit picture.
+///
+/// Haze is about a thousandth thinner one meter higher. At dusk, when the sky darkens fastest, it
+/// loses less than half a percent while the sun goes down by this angle.
+const SKY_VIEW_TOLERANCE: SkyTolerance = SkyTolerance {
+    radius: 1.0,
+    axes: 1.0e-6,
+    direction: 1.0e-4,
+    illuminance: 0.002,
+};
+
+/// For the environment map, which is only seen as light on surfaces, and costs more than the table.
+const ENVIRONMENT_TOLERANCE: SkyTolerance = SkyTolerance {
+    radius: 20.0,
+    axes: 3.0e-6,
+    direction: 5.0e-4,
+    illuminance: 0.01,
+};
 
 /// What the transmittance and multiscattering lookup tables are computed from.
 #[derive(PartialEq, Debug)]
@@ -41,7 +69,7 @@ struct MediumInputs {
 }
 
 /// What the sky-view lookup table is computed from, besides [`MediumInputs`].
-#[derive(PartialEq, Debug)]
+#[derive(Clone, PartialEq, Debug)]
 struct SkyInputs {
     /// Distance from the center of the planet to the camera.
     radius: f32,
@@ -53,14 +81,21 @@ struct SkyInputs {
 }
 
 impl SkyInputs {
-    fn matches(&self, other: &Self) -> bool {
-        self.radius == other.radius
+    fn matches(&self, other: &Self, tolerance: &SkyTolerance) -> bool {
+        (self.radius - other.radius).abs() <= tolerance.radius
             && self
                 .axes
                 .iter()
                 .zip(&other.axes)
-                .all(|(axis, other)| axis.abs_diff_eq(*other, AXES_TOLERANCE))
-            && self.lights == other.lights
+                .all(|(axis, other)| axis.abs_diff_eq(*other, tolerance.axes))
+            && self.lights.len() == other.lights.len()
+            && self.lights.iter().zip(&other.lights).all(|(light, other)| {
+                let (direction, illuminance) = light;
+                let (other_direction, other_illuminance) = other;
+                direction.distance(*other_direction) <= tolerance.direction
+                    && (illuminance - other_illuminance).abs().max_element()
+                        <= tolerance.illuminance * illuminance.abs().max_element()
+            })
             && self.samples == other.samples
             && self.output == other.output
     }
@@ -89,11 +124,14 @@ struct AerialInputs {
 pub struct AtmosphereLutState {
     medium: Option<MediumInputs>,
     sky: Option<SkyInputs>,
+    /// Those of the sky that the environment map was drawn from.
+    environment: Option<SkyInputs>,
     aerial: Option<AerialInputs>,
     medium_is_due: AtomicBool,
     sky_is_due: AtomicBool,
     aerial_is_due: AtomicBool,
-    sky_revision: AtomicU32,
+    environment_is_due: AtomicBool,
+    environment_revision: AtomicU32,
 }
 
 impl AtmosphereLutState {
@@ -104,8 +142,18 @@ impl AtmosphereLutState {
             *self.medium_is_due.get_mut() = true;
         }
         // Compared with the inputs that were used last, so that small steps add up.
-        let sky_changed =
-            medium_changed || !self.sky.as_ref().is_some_and(|last| last.matches(&sky));
+        let is_near = |last: &Option<SkyInputs>, tolerance: &SkyTolerance| {
+            last.as_ref()
+                .is_some_and(|last| last.matches(&sky, tolerance))
+        };
+        let environment_changed =
+            medium_changed || !is_near(&self.environment, &ENVIRONMENT_TOLERANCE);
+        // The environment map is drawn from the table, which has to be that of now.
+        let sky_changed = environment_changed || !is_near(&self.sky, &SKY_VIEW_TOLERANCE);
+        if environment_changed {
+            self.environment = Some(sky.clone());
+            *self.environment_is_due.get_mut() = true;
+        }
         if sky_changed {
             self.sky = Some(sky);
             *self.sky_is_due.get_mut() = true;
@@ -124,8 +172,8 @@ impl AtmosphereLutState {
     /// Whether the sky-view lookup table has to be computed now.
     pub(super) fn take_sky(&self) -> bool {
         let is_due = self.sky_is_due.swap(false, Ordering::Relaxed);
-        if is_due {
-            self.sky_revision.fetch_add(1, Ordering::Relaxed);
+        if is_due && self.environment_is_due.swap(false, Ordering::Relaxed) {
+            self.environment_revision.fetch_add(1, Ordering::Relaxed);
         }
         is_due
     }
@@ -135,9 +183,9 @@ impl AtmosphereLutState {
         self.aerial_is_due.swap(false, Ordering::Relaxed)
     }
 
-    /// Changes each time the sky-view lookup table is computed.
-    pub(super) fn sky_revision(&self) -> u32 {
-        self.sky_revision.load(Ordering::Relaxed)
+    /// Changes when the sky-view lookup table is computed for a sky whose light is another.
+    pub(super) fn environment_revision(&self) -> u32 {
+        self.environment_revision.load(Ordering::Relaxed)
     }
 }
 
@@ -216,6 +264,7 @@ pub(super) fn update_atmosphere_lut_state(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bevy_math::ops;
 
     fn sky(radius: f32, axes: [Vec3A; 3], illuminance: f32) -> SkyInputs {
         SkyInputs {
@@ -232,29 +281,113 @@ mod tests {
         *ID.get_or_init(TextureId::new)
     }
 
+    fn still_medium() -> MediumInputs {
+        static VIEW: std::sync::OnceLock<TextureViewId> = std::sync::OnceLock::new();
+        let view = *VIEW.get_or_init(TextureViewId::new);
+        MediumInputs {
+            ground_albedo: Vec3::splat(0.3),
+            inner_radius: GROUND,
+            outer_radius: 6_460_000.0,
+            medium: [view; 2],
+            samples: [1; 3],
+            outputs: [test_texture(); 2],
+        }
+    }
+
+    fn still_aerial() -> AerialInputs {
+        AerialInputs {
+            atmosphere_from_world: Mat4::IDENTITY,
+            world_from_view: Mat4::IDENTITY,
+            clip_from_view: Mat4::IDENTITY,
+            max_distance: 1.0,
+            samples: 1,
+            output: test_texture(),
+        }
+    }
+
+    const GROUND: f32 = 6_360_000.0;
+    const AXES: [Vec3A; 3] = [Vec3A::X, Vec3A::Y, Vec3A::Z];
+
+    /// How often the table and the environment map are made over frames that each have a sky.
+    fn made(frames: impl Iterator<Item = SkyInputs>) -> (u32, u32) {
+        let mut state = AtmosphereLutState::default();
+        let mut tables = 0;
+        for sky in frames {
+            state.update(still_medium(), sky, still_aerial());
+            tables += u32::from(state.take_sky());
+        }
+        (tables, state.environment_revision())
+    }
+
+    /// A sun that goes up by `degrees` over this many frames.
+    fn sunrise(degrees: f32, frames: u16) -> impl Iterator<Item = SkyInputs> {
+        (0..=frames).map(move |frame| {
+            let angle = degrees.to_radians() * f32::from(frame) / f32::from(frames);
+            let mut sky = sky(GROUND, AXES, 100_000.0);
+            sky.lights[0].0 = Vec3::new(ops::cos(angle), ops::sin(angle), 0.0);
+            sky
+        })
+    }
+
     #[test]
     fn sky_is_reused_until_the_camera_or_a_light_changes() {
-        let axes = [Vec3A::X, Vec3A::Y, Vec3A::Z];
-        let last = sky(6_360_000.0, axes, 100_000.0);
-        assert!(last.matches(&sky(6_360_000.0, axes, 100_000.0)));
-        assert!(!last.matches(&sky(6_360_001.0, axes, 100_000.0)));
-        assert!(!last.matches(&sky(6_360_000.0, axes, 90_000.0)));
+        let last = sky(GROUND, AXES, 100_000.0);
+        let matches = |other: &SkyInputs| last.matches(other, &SKY_VIEW_TOLERANCE);
+        assert!(matches(&sky(GROUND, AXES, 100_000.0)));
+        assert!(!matches(&sky(GROUND + 2.0, AXES, 100_000.0)));
+        assert!(!matches(&sky(GROUND, AXES, 90_000.0)));
+        // A light that goes out, and one that is added.
+        assert!(!matches(&sky(GROUND, AXES, 0.0)));
+        let mut two = sky(GROUND, AXES, 100_000.0);
+        two.lights.push((Vec3::X, Vec3::ONE));
+        assert!(!matches(&two));
 
-        let turned = |angle: f32| axes.map(|axis| bevy_math::Quat::from_rotation_x(angle) * axis);
+        let turned = |angle: f32| AXES.map(|axis| bevy_math::Quat::from_rotation_x(angle) * axis);
         // One meter along the ground, then a hundred.
-        assert!(last.matches(&sky(6_360_000.0, turned(1.6e-7), 100_000.0)));
-        assert!(!last.matches(&sky(6_360_000.0, turned(1.6e-5), 100_000.0)));
+        assert!(matches(&sky(GROUND, turned(1.6e-7), 100_000.0)));
+        assert!(!matches(&sky(GROUND, turned(1.6e-5), 100_000.0)));
+    }
+
+    #[test]
+    fn a_walk_on_uneven_ground_reuses_the_sky_and_a_climb_does_not() {
+        // Half a meter up and down, over ten seconds.
+        let walk = (0..600_u16).map(|frame| {
+            let height = 1.7 + 0.5 * ops::sin(f32::from(frame) * 0.05);
+            sky(GROUND + height, AXES, 100_000.0)
+        });
+        assert_eq!(made(walk), (1, 1));
+        // A hundred meters up, by steps that are each too small to be seen.
+        let climb =
+            (0..=1000_u16).map(|frame| sky(GROUND + 0.1 * f32::from(frame), AXES, 100_000.0));
+        let (tables, maps) = made(climb);
+        // The distance to the center of the planet has steps of half a meter in 32 bits.
+        assert!((50..=100).contains(&tables), "{tables}");
+        assert!((4..=6).contains(&maps), "{maps}");
+    }
+
+    #[test]
+    fn a_sun_that_moves_by_the_hour_is_followed() {
+        // Ten seconds of a day of twenty-four minutes: the table every other frame, the map about
+        // eight times a second.
+        let (tables, maps) = made(sunrise(2.5, 600));
+        assert!((200..=450).contains(&tables), "{tables}");
+        assert!((70..=88).contains(&maps), "{maps}");
+        // A minute of a real day.
+        let (tables, maps) = made(sunrise(0.25, 3600));
+        assert!((30..=45).contains(&tables), "{tables}");
+        assert!((7..=9).contains(&maps), "{maps}");
     }
 
     #[test]
     fn work_that_was_not_recorded_stays_due() {
-        let state = AtmosphereLutState {
-            sky_is_due: AtomicBool::new(true),
-            ..Default::default()
-        };
-        assert_eq!(state.sky_revision(), 0);
+        let mut state = AtmosphereLutState::default();
+        // The pipelines still compile for two frames.
+        for _ in 0..2 {
+            state.update(still_medium(), sky(GROUND, AXES, 1.0), still_aerial());
+        }
+        assert_eq!(state.environment_revision(), 0);
         assert!(state.take_sky());
         assert!(!state.take_sky());
-        assert_eq!(state.sky_revision(), 1);
+        assert_eq!(state.environment_revision(), 1);
     }
 }
