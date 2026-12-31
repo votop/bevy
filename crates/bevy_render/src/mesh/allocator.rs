@@ -13,6 +13,7 @@ use bevy_ecs::{
 use bevy_log::warn;
 use bevy_mesh::Indices;
 use bevy_shape::{Aabb2d, BoundingVolume};
+use bevy_tasks::{ComputeTaskPool, TaskPool};
 use glam::Vec4;
 use wgpu::{BufferUsages, DownlevelFlags, COPY_BUFFER_ALIGNMENT};
 
@@ -504,11 +505,52 @@ impl MeshAllocator {
                 continue;
             }
             self.copy_mesh_metadata(mesh_id, mesh, render_device, render_queue);
-            self.copy_mesh_vertex_data(mesh_id, mesh, render_device, render_queue);
-            self.copy_mesh_index_data(mesh_id, mesh, render_device, render_queue);
             #[cfg(feature = "morph")]
             self.copy_mesh_morph_target_data(mesh_id, mesh, render_device, render_queue);
         }
+
+        // Vertices and indices are most of the bytes: the memory for them is handed out here, and
+        // filled on all threads.
+        let mut views = Vec::new();
+        for (mesh_id, mesh) in &extracted_meshes.extracted {
+            let len = mesh.get_vertex_buffer_size();
+            if len == 0 {
+                continue;
+            }
+            let vertices = self.stage_element_data(
+                &MeshAllocationKey::new(*mesh_id, ElementClass::Vertex),
+                len,
+                |slice| mesh.write_packed_vertex_buffer_data(slice),
+                render_device,
+                render_queue,
+            );
+            let indices = mesh.get_index_buffer_bytes().and_then(|bytes| {
+                let view = self.stage_element_data(
+                    &MeshAllocationKey::new(*mesh_id, ElementClass::Index),
+                    bytes.len(),
+                    |mut slice| slice.copy_from_slice(bytes),
+                    render_device,
+                    render_queue,
+                );
+                Some((view?, bytes))
+            });
+            if vertices.is_some() || indices.is_some() {
+                views.push((mesh, vertices, indices));
+            }
+        }
+        ComputeTaskPool::get_or_init(TaskPool::default).scope(|scope| {
+            for (mesh, vertices, indices) in &mut views {
+                scope.spawn(async move {
+                    if let Some(view) = vertices {
+                        let len = mesh.get_vertex_buffer_size();
+                        mesh.write_packed_vertex_buffer_data(view.slice(..len));
+                    }
+                    if let Some((view, bytes)) = indices {
+                        view.slice(..bytes.len()).copy_from_slice(bytes);
+                    }
+                });
+            }
+        });
     }
 
     /// Copies vertex array data from a mesh into the appropriate spot in the
@@ -553,48 +595,6 @@ impl MeshAllocator {
             &MeshAllocationKey::new(*mesh_id, ElementClass::Metadata),
             size_of::<MeshMetadata>(),
             |mut slice| slice.copy_from_slice(bytemuck::cast_slice(&[metadata])),
-            render_device,
-            render_queue,
-        );
-    }
-
-    /// Copies vertex array data from a mesh into the appropriate spot in the
-    /// slab.
-    fn copy_mesh_vertex_data(
-        &mut self,
-        mesh_id: &AssetId<Mesh>,
-        mesh: &Mesh,
-        render_device: &RenderDevice,
-        render_queue: &RenderQueue,
-    ) {
-        // Call the generic function.
-        self.copy_element_data(
-            &MeshAllocationKey::new(*mesh_id, ElementClass::Vertex),
-            mesh.get_vertex_buffer_size(),
-            |slice| mesh.write_packed_vertex_buffer_data(slice),
-            render_device,
-            render_queue,
-        );
-    }
-
-    /// Copies index array data from a mesh into the appropriate spot in the
-    /// slab.
-    fn copy_mesh_index_data(
-        &mut self,
-        mesh_id: &AssetId<Mesh>,
-        mesh: &Mesh,
-        render_device: &RenderDevice,
-        render_queue: &RenderQueue,
-    ) {
-        let Some(index_data) = mesh.get_index_buffer_bytes() else {
-            return;
-        };
-
-        // Call the generic function.
-        self.copy_element_data(
-            &MeshAllocationKey::new(*mesh_id, ElementClass::Index),
-            index_data.len(),
-            |mut slice| slice.copy_from_slice(index_data),
             render_device,
             render_queue,
         );
