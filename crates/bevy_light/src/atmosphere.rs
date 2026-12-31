@@ -17,7 +17,7 @@ use bevy_image::Image;
 use bevy_math::{ops, FloatPow, Vec3};
 use bevy_platform::collections::HashSet;
 use bevy_reflect::TypePath;
-use bevy_transform::components::GlobalTransform;
+use bevy_transform::components::{GlobalTransform, Transform};
 use core::f32::{self, consts::PI};
 use smallvec::SmallVec;
 use wgpu_types::TextureFormat;
@@ -66,6 +66,12 @@ fn set_default_transform(mut world: DeferredWorld<'_>, HookContext { entity, .. 
         && *transform == GlobalTransform::default()
     {
         *transform = GlobalTransform::from_translation(-Vec3::Y * inner_radius);
+    }
+    // Propagation computes the global transform from this one, and would put the planet back at the origin.
+    if let Some(mut transform) = world.get_mut::<Transform>(entity)
+        && *transform == Transform::IDENTITY
+    {
+        transform.translation = -Vec3::Y * inner_radius;
     }
 }
 
@@ -608,5 +614,31 @@ pub fn extract_chromatic_phase_textures(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bevy_ecs::world::World;
+
+    #[test]
+    fn default_place_is_below_the_origin_with_or_without_a_transform() {
+        let mut world = World::new();
+        let below = -Vec3::Y * 6_360_000.0;
+        let alone = world.spawn(Atmosphere::earth(Handle::default())).id();
+        let placed = world
+            .spawn((Atmosphere::earth(Handle::default()), Transform::IDENTITY))
+            .id();
+        let moved = Transform::from_xyz(0.0, 10.0, 0.0);
+        let kept = world
+            .spawn((Atmosphere::earth(Handle::default()), moved))
+            .id();
+        assert_eq!(
+            world.get::<GlobalTransform>(alone).unwrap().translation(),
+            below
+        );
+        assert_eq!(world.get::<Transform>(placed).unwrap().translation, below);
+        assert_eq!(*world.get::<Transform>(kept).unwrap(), moved);
     }
 }
