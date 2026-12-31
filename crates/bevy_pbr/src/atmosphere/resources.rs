@@ -22,7 +22,7 @@ use bevy_render::{
     render_asset::RenderAssets,
     render_resource::{binding_types::*, *},
     renderer::{RenderDevice, RenderQueue},
-    texture::{CachedTexture, TextureCache},
+    texture::CachedTexture,
     view::{ExtractedView, Msaa, ViewDepthStencilTexture, ViewUniform, ViewUniforms},
 };
 use bevy_shader::Shader;
@@ -394,76 +394,66 @@ pub struct AtmosphereTextures {
     pub aerial_view_lut: CachedTexture,
 }
 
+impl AtmosphereTextures {
+    fn sizes(&self) -> [Extent3d; 4] {
+        [
+            &self.transmittance_lut,
+            &self.multiscattering_lut,
+            &self.sky_view_lut,
+            &self.aerial_view_lut,
+        ]
+        .map(|lut| lut.texture.size())
+    }
+}
+
+/// Creates the lookup tables of each view, or creates them again when their size changes.
+///
+/// They hold their content from frame to frame, so they are not taken from the texture cache, which
+/// may give a texture to another view in the next frame.
 pub(super) fn prepare_atmosphere_textures(
-    views: Query<(Entity, &GpuAtmosphereSettings), With<ExtractedAtmosphere>>,
+    views: Query<
+        (Entity, &GpuAtmosphereSettings, Option<&AtmosphereTextures>),
+        With<ExtractedAtmosphere>,
+    >,
     render_device: Res<RenderDevice>,
-    mut texture_cache: ResMut<TextureCache>,
     mut commands: Commands,
 ) {
-    for (entity, lut_settings) in &views {
-        let transmittance_lut = texture_cache.get(
-            &render_device,
-            TextureDescriptor {
-                label: Some("transmittance_lut"),
-                size: lut_settings.transmittance_lut_size.to_extents(),
+    for (entity, settings, existing) in &views {
+        let sizes = [
+            settings.transmittance_lut_size.to_extents(),
+            settings.multiscattering_lut_size.to_extents(),
+            settings.sky_view_lut_size.to_extents(),
+            settings.aerial_view_lut_size.to_extents(),
+        ];
+        if existing.is_some_and(|textures| textures.sizes() == sizes) {
+            continue;
+        }
+        let create = |label, size, dimension| {
+            let texture = render_device.create_texture(&TextureDescriptor {
+                label: Some(label),
+                size,
                 mip_level_count: 1,
                 sample_count: 1,
-                dimension: TextureDimension::D2,
+                dimension,
                 format: TextureFormat::Rgba16Float,
                 usage: TextureUsages::STORAGE_BINDING | TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
-            },
-        );
-
-        let multiscattering_lut = texture_cache.get(
-            &render_device,
-            TextureDescriptor {
-                label: Some("multiscattering_lut"),
-                size: lut_settings.multiscattering_lut_size.to_extents(),
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: TextureDimension::D2,
-                format: TextureFormat::Rgba16Float,
-                usage: TextureUsages::STORAGE_BINDING | TextureUsages::TEXTURE_BINDING,
-                view_formats: &[],
-            },
-        );
-
-        let sky_view_lut = texture_cache.get(
-            &render_device,
-            TextureDescriptor {
-                label: Some("sky_view_lut"),
-                size: lut_settings.sky_view_lut_size.to_extents(),
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: TextureDimension::D2,
-                format: TextureFormat::Rgba16Float,
-                usage: TextureUsages::STORAGE_BINDING | TextureUsages::TEXTURE_BINDING,
-                view_formats: &[],
-            },
-        );
-
-        let aerial_view_lut = texture_cache.get(
-            &render_device,
-            TextureDescriptor {
-                label: Some("aerial_view_lut"),
-                size: lut_settings.aerial_view_lut_size.to_extents(),
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: TextureDimension::D3,
-                format: TextureFormat::Rgba16Float,
-                usage: TextureUsages::STORAGE_BINDING | TextureUsages::TEXTURE_BINDING,
-                view_formats: &[],
-            },
-        );
-
-        commands.entity(entity).insert({
-            AtmosphereTextures {
-                transmittance_lut,
-                multiscattering_lut,
-                sky_view_lut,
-                aerial_view_lut,
+            });
+            CachedTexture {
+                default_view: texture.create_view(&TextureViewDescriptor::default()),
+                texture,
             }
+        };
+        let [transmittance, multiscattering, sky_view, aerial_view] = sizes;
+        commands.entity(entity).insert(AtmosphereTextures {
+            transmittance_lut: create("transmittance_lut", transmittance, TextureDimension::D2),
+            multiscattering_lut: create(
+                "multiscattering_lut",
+                multiscattering,
+                TextureDimension::D2,
+            ),
+            sky_view_lut: create("sky_view_lut", sky_view, TextureDimension::D2),
+            aerial_view_lut: create("aerial_view_lut", aerial_view, TextureDimension::D3),
         });
     }
 }
@@ -533,6 +523,35 @@ impl AtmosphereTransformsOffset {
     }
 }
 
+/// The position of the camera relative to the center of the planet, and the local axes of the
+/// atmosphere at that position: see [`AtmosphereTransform`].
+pub(super) fn atmosphere_axes(
+    view: &ExtractedView,
+    gpu_atmosphere: &GpuAtmosphere,
+) -> (Vec3A, [Vec3A; 3]) {
+    // Camera position in atmosphere space
+    let cam_world = view.world_from_view.translation();
+    let cam_pos = Vec3A::from(
+        gpu_atmosphere
+            .world_to_atmosphere
+            .transform_point3(cam_world),
+    );
+
+    // Up is the local planet surface normal.
+    let atmo_y = cam_pos.try_normalize().unwrap_or(Vec3A::Y);
+
+    // World-horizontal reference for back, projected orthogonal to atmo_y.
+    let world_ref = Vec3A::NEG_Z;
+    let ref_horizontal = world_ref - atmo_y * atmo_y.dot(world_ref);
+    let atmo_z = ref_horizontal.try_normalize().unwrap_or_else(|| {
+        // `NEG_Z` is degenerate at the poles of a Z-up world.
+        let fallback_ref = Vec3A::NEG_Y;
+        (fallback_ref - atmo_y * atmo_y.dot(fallback_ref)).normalize()
+    });
+    let atmo_x = atmo_y.cross(atmo_z).normalize();
+    (cam_pos, [atmo_x, atmo_y, atmo_z])
+}
+
 pub(super) fn prepare_atmosphere_transforms(
     views: Query<
         (Entity, &ExtractedView, &GpuAtmosphere),
@@ -553,26 +572,7 @@ pub(super) fn prepare_atmosphere_transforms(
     };
 
     for (entity, view, gpu_atmosphere) in &views {
-        // Camera position in atmosphere space
-        let cam_world = view.world_from_view.translation();
-        let cam_pos = Vec3A::from(
-            gpu_atmosphere
-                .world_to_atmosphere
-                .transform_point3(cam_world),
-        );
-
-        // Up is the local planet surface normal.
-        let atmo_y = cam_pos.try_normalize().unwrap_or(Vec3A::Y);
-
-        // World-horizontal reference for back, projected orthogonal to atmo_y.
-        let world_ref = Vec3A::NEG_Z;
-        let ref_horizontal = world_ref - atmo_y * atmo_y.dot(world_ref);
-        let atmo_z = ref_horizontal.try_normalize().unwrap_or_else(|| {
-            // `NEG_Z` is degenerate at the poles of a Z-up world.
-            let fallback_ref = Vec3A::NEG_Y;
-            (fallback_ref - atmo_y * atmo_y.dot(fallback_ref)).normalize()
-        });
-        let atmo_x = atmo_y.cross(atmo_z).normalize();
+        let (_, [atmo_x, atmo_y, atmo_z]) = atmosphere_axes(view, gpu_atmosphere);
 
         let world_from_atmosphere = Mat4::from(Affine3A::from_cols(
             atmo_x,

@@ -36,8 +36,8 @@ use bevy_render::{
         ComputePipelineDescriptor, DownlevelFlags, Extent3d, FilterMode, MipmapFilterMode,
         PipelineCache, Sampler, SamplerBindingType, SamplerDescriptor, ShaderStages, ShaderType,
         SpecializedComputePipelines, StorageTextureAccess, Texture, TextureAspect,
-        TextureDescriptor, TextureDimension, TextureFormat, TextureSampleType, TextureUsages,
-        TextureView, TextureViewDescriptor, TextureViewDimension, UniformBuffer,
+        TextureDescriptor, TextureDimension, TextureFormat, TextureId, TextureSampleType,
+        TextureUsages, TextureView, TextureViewDescriptor, TextureViewDimension, UniformBuffer,
     },
     renderer::{RenderAdapter, RenderContext, RenderDevice, RenderQueue},
     sync_component::{SyncComponent, SyncComponentPlugin},
@@ -65,6 +65,7 @@ use bevy_shader::ShaderDefVal;
 use core::cmp::min;
 use tracing::info;
 
+use crate::atmosphere::AtmosphereEnvironmentMapState;
 use crate::Bluenoise;
 
 /// Stores the bind group layouts for the environment map generation pipelines
@@ -149,7 +150,11 @@ impl Plugin for EnvironmentMapGenerationPlugin {
                         .in_set(RenderSystems::PrepareBindGroups),
                     prepare_generated_environment_map_intermediate_textures
                         .in_set(RenderSystems::PrepareResources),
-                    (downsampling_system, filtering_system)
+                    (
+                        update_environment_map_filter_state,
+                        downsampling_system,
+                        filtering_system,
+                    )
                         .chain()
                         .after(RenderSystems::PrepareBindGroups)
                         .before(RenderSystems::Render),
@@ -387,6 +392,66 @@ pub struct RenderEnvironmentMap {
     pub intensity: f32,
     pub rotation: Quat,
     pub affects_lightmapped_mesh_diffuse: bool,
+}
+
+/// What the filtered maps of an environment map were computed from.
+#[derive(PartialEq, Clone, Copy, Debug)]
+struct FilterInputs {
+    source: TextureId,
+    outputs: [TextureId; 2],
+    /// Counts how often the atmosphere drew the source.
+    revision: u32,
+}
+
+/// Which steps of the filtering of an environment map have to be done.
+#[derive(Component, Default)]
+pub struct EnvironmentMapFilterState {
+    inputs: Option<FilterInputs>,
+    needs_downsampling: bool,
+    needs_filtering: bool,
+}
+
+impl EnvironmentMapFilterState {
+    fn update(&mut self, inputs: FilterInputs, may_change_unseen: bool) {
+        if may_change_unseen || self.inputs != Some(inputs) {
+            self.inputs = Some(inputs);
+            self.needs_downsampling = true;
+            self.needs_filtering = true;
+        }
+    }
+}
+
+/// Finds the environment maps whose source changed since they were filtered.
+pub fn update_environment_map_filter_state(
+    mut light_probes: Query<(
+        Entity,
+        &RenderEnvironmentMap,
+        Option<&AtmosphereEnvironmentMapState>,
+        Option<&mut EnvironmentMapFilterState>,
+    )>,
+    mut commands: Commands,
+) {
+    for (entity, env_map, atmosphere, state) in &mut light_probes {
+        let inputs = FilterInputs {
+            source: env_map.environment_map.texture.id(),
+            outputs: [
+                env_map.diffuse_map.texture.id(),
+                env_map.specular_map.texture.id(),
+            ],
+            revision: atmosphere.map_or(0, AtmosphereEnvironmentMapState::revision),
+        };
+        // Somebody else may draw to such a texture at any time.
+        let usage = env_map.environment_map.texture_descriptor.usage;
+        let may_change_unseen = atmosphere.is_none()
+            && usage.intersects(TextureUsages::RENDER_ATTACHMENT | TextureUsages::STORAGE_BINDING);
+        if let Some(mut state) = state {
+            state.update(inputs, may_change_unseen);
+        } else {
+            let mut state = EnvironmentMapFilterState::default();
+            state.update(inputs, may_change_unseen);
+            commands.entity(entity).insert(state);
+        }
+    }
 }
 
 #[derive(Component)]
@@ -744,7 +809,11 @@ fn create_placeholder_storage_view(render_device: &RenderDevice) -> TextureView 
 }
 
 pub fn downsampling_system(
-    query: Query<(&GeneratorBindGroups, &RenderEnvironmentMap)>,
+    mut query: Query<(
+        &GeneratorBindGroups,
+        &RenderEnvironmentMap,
+        &mut EnvironmentMapFilterState,
+    )>,
     pipeline_cache: Res<PipelineCache>,
     pipelines: Option<Res<GeneratorPipelines>>,
     mut ctx: RenderContext,
@@ -772,7 +841,12 @@ pub fn downsampling_system(
     let diagnostics = ctx.diagnostic_recorder();
     let diagnostics = diagnostics.as_deref();
 
-    for (bind_groups, env_map_light) in &query {
+    for (bind_groups, env_map_light, mut state) in &mut query {
+        if !state.needs_downsampling {
+            continue;
+        }
+        state.needs_downsampling = false;
+
         // Copy base mip using compute shader with pre-built bind group
         {
             let mut compute_pass =
@@ -844,7 +918,11 @@ pub fn downsampling_system(
 }
 
 pub fn filtering_system(
-    query: Query<(&GeneratorBindGroups, &RenderEnvironmentMap)>,
+    mut query: Query<(
+        &GeneratorBindGroups,
+        &RenderEnvironmentMap,
+        &mut EnvironmentMapFilterState,
+    )>,
     pipeline_cache: Res<PipelineCache>,
     pipelines: Option<Res<GeneratorPipelines>>,
     mut ctx: RenderContext,
@@ -864,7 +942,13 @@ pub fn filtering_system(
     let diagnostics = ctx.diagnostic_recorder();
     let diagnostics = diagnostics.as_deref();
 
-    for (bind_groups, env_map_light) in &query {
+    for (bind_groups, env_map_light, mut state) in &mut query {
+        // The pipelines that downsample may still be compiling.
+        if !state.needs_filtering || state.needs_downsampling {
+            continue;
+        }
+        state.needs_filtering = false;
+
         // Radiance convolution pass
         {
             let mut compute_pass =
@@ -1011,5 +1095,5 @@ pub fn generate_environment_map_light(
 }
 
 impl SyncComponent<RenderApp, EnvironmentMapGenerationPlugin> for GeneratedEnvironmentMapLight {
-    type Target = RenderEnvironmentMap;
+    type Target = (RenderEnvironmentMap, EnvironmentMapFilterState);
 }

@@ -1,3 +1,4 @@
+use super::changes::AtmosphereLutState;
 use crate::{
     resources::{
         AtmosphereSampler, AtmosphereTextures, AtmosphereTransform, AtmosphereTransforms,
@@ -11,7 +12,7 @@ use bevy_ecs::{
     entity::Entity,
     lifecycle::{Insert, Remove},
     observer::On,
-    query::{Has, With, Without},
+    query::{Has, With},
     resource::Resource,
     system::{Commands, Query, Res, ResMut},
     template::FromTemplate,
@@ -21,6 +22,7 @@ use bevy_light::{
     AtmosphereEnvironmentMapLight, EnvironmentMapLight, GeneratedEnvironmentMapLight,
 };
 use bevy_math::{Quat, UVec2};
+use bevy_platform::sync::atomic::{AtomicU32, Ordering};
 use bevy_render::{
     diagnostic::RecordDiagnostics,
     extract_component::{ComponentUniforms, DynamicUniformIndex, ExtractComponent},
@@ -37,7 +39,7 @@ use tracing::warn;
 // Render world representation of an environment map light for the atmosphere
 #[derive(Component, ExtractComponent, Clone, FromTemplate)]
 #[extract_app(RenderApp)]
-#[extract_component_sync_target((Self, AtmosphereProbeTextures, AtmosphereProbeBindGroups))]
+#[extract_component_sync_target((Self, AtmosphereProbeTextures, AtmosphereProbeBindGroups, AtmosphereEnvironmentMapState))]
 pub struct AtmosphereEnvironmentMap {
     pub environment_map: Handle<Image>,
     pub size: UVec2,
@@ -45,6 +47,8 @@ pub struct AtmosphereEnvironmentMap {
 
 #[derive(Component)]
 pub struct AtmosphereProbeTextures {
+    /// The environment map, and the lookup table it is drawn from.
+    source: (TextureId, TextureId),
     pub environment: TextureView,
     pub transmittance_lut: CachedTexture,
     pub multiscattering_lut: CachedTexture,
@@ -100,6 +104,31 @@ pub fn init_atmosphere_probe_layout(mut commands: Commands) {
     commands.insert_resource(AtmosphereProbeLayouts { environment });
 }
 
+/// Which sky an environment map shows.
+#[derive(Component, Default)]
+pub struct AtmosphereEnvironmentMapState {
+    /// The revision of the sky it was drawn from plus one, or zero.
+    drawn_from: AtomicU32,
+    revision: AtomicU32,
+}
+
+impl AtmosphereEnvironmentMapState {
+    /// Changes each time the environment map is drawn.
+    pub(crate) fn revision(&self) -> u32 {
+        self.revision.load(Ordering::Relaxed)
+    }
+
+    /// Whether the environment map has to be drawn from this revision of the sky.
+    fn take(&self, sky_revision: u32) -> bool {
+        let sky = sky_revision.wrapping_add(1);
+        let is_due = self.drawn_from.swap(sky, Ordering::Relaxed) != sky;
+        if is_due {
+            self.revision.fetch_add(1, Ordering::Relaxed);
+        }
+        is_due
+    }
+}
+
 pub(super) fn prepare_atmosphere_probe_bind_groups(
     probes: Query<(Entity, &AtmosphereProbeTextures), With<AtmosphereEnvironmentMap>>,
     render_device: Res<RenderDevice>,
@@ -141,34 +170,50 @@ pub(super) fn prepare_atmosphere_probe_bind_groups(
     }
 }
 
+/// Borrows the lookup tables that each environment map is drawn from: those of its own view when it is on
+/// a camera, or else those of the first view.
 pub(super) fn prepare_probe_textures(
     view_textures: Query<&AtmosphereTextures, With<ExtractedAtmosphere>>,
-    probes: Query<(Entity, &AtmosphereEnvironmentMap), Without<AtmosphereProbeTextures>>,
+    probes: Query<(
+        Entity,
+        &AtmosphereEnvironmentMap,
+        Option<&AtmosphereProbeTextures>,
+    )>,
     gpu_images: Res<RenderAssets<GpuImage>>,
     mut commands: Commands,
 ) {
-    // Get the first view entity's textures to borrow
-    let Some(view_textures) = view_textures.iter().next() else {
-        return;
-    };
-
-    for (probe, render_env_map) in &probes {
+    for (probe, render_env_map, existing) in &probes {
+        let own_view = view_textures.get(probe).ok();
+        let Some(view_textures) = own_view.or_else(|| view_textures.iter().next()) else {
+            continue;
+        };
         let Some(environment) = gpu_images.get(&render_env_map.environment_map) else {
             continue;
         };
+        let source = (
+            environment.texture.id(),
+            view_textures.sky_view_lut.texture.id(),
+        );
+        if existing.is_some_and(|textures| textures.source == source) {
+            continue;
+        }
 
         let environment_view = environment.texture.create_view(&TextureViewDescriptor {
             dimension: Some(TextureViewDimension::D2Array),
             ..Default::default()
         });
 
-        commands.entity(probe).insert(AtmosphereProbeTextures {
-            environment: environment_view,
-            transmittance_lut: view_textures.transmittance_lut.clone(),
-            multiscattering_lut: view_textures.multiscattering_lut.clone(),
-            sky_view_lut: view_textures.sky_view_lut.clone(),
-            aerial_view_lut: view_textures.aerial_view_lut.clone(),
-        });
+        commands.entity(probe).insert((
+            AtmosphereProbeTextures {
+                source,
+                environment: environment_view,
+                transmittance_lut: view_textures.transmittance_lut.clone(),
+                multiscattering_lut: view_textures.multiscattering_lut.clone(),
+                sky_view_lut: view_textures.sky_view_lut.clone(),
+                aerial_view_lut: view_textures.aerial_view_lut.clone(),
+            },
+            AtmosphereEnvironmentMapState::default(),
+        ));
     }
 }
 
@@ -282,13 +327,21 @@ pub fn on_remove_atmosphere_environment_map_light(
 
 pub fn atmosphere_environment(
     view: ViewQuery<(
+        Entity,
+        &AtmosphereLutState,
         &DynamicUniformIndex<GpuAtmosphere>,
         &DynamicUniformIndex<GpuAtmosphereSettings>,
         &AtmosphereTransformsOffset,
         &ViewUniformOffset,
         &ViewLightsUniformOffset,
     )>,
-    probe_query: Query<(&AtmosphereProbeBindGroups, &AtmosphereEnvironmentMap)>,
+    views: Query<Entity, With<AtmosphereLutState>>,
+    probe_query: Query<(
+        Entity,
+        &AtmosphereProbeBindGroups,
+        &AtmosphereEnvironmentMap,
+        &AtmosphereEnvironmentMapState,
+    )>,
     pipeline_cache: Res<PipelineCache>,
     pipelines: Res<AtmosphereProbePipeline>,
     mut ctx: RenderContext,
@@ -299,6 +352,8 @@ pub fn atmosphere_environment(
     };
 
     let (
+        view_entity,
+        lut_state,
         atmosphere_uniforms_offset,
         settings_uniforms_offset,
         atmosphere_transforms_offset,
@@ -310,7 +365,17 @@ pub fn atmosphere_environment(
     let diagnostics = diagnostics.as_deref();
     let time_span = diagnostics.time_span(ctx.command_encoder(), "atmosphere_environment");
 
-    for (bind_groups, env_map_light) in probe_query.iter() {
+    let first_view = views.iter().next();
+    for (probe, bind_groups, env_map_light, state) in probe_query.iter() {
+        // A camera has the sky that it sees itself. Any other probe has that of the first view.
+        let owner = if views.contains(probe) {
+            Some(probe)
+        } else {
+            first_view
+        };
+        if owner != Some(view_entity) || !state.take(lut_state.sky_revision()) {
+            continue;
+        }
         let command_encoder = ctx.command_encoder();
         let mut pass = command_encoder.begin_compute_pass(&ComputePassDescriptor {
             label: Some("environment_pass"),

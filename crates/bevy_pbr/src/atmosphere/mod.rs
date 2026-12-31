@@ -36,7 +36,9 @@
 //!
 //! [Unreal Engine Implementation]: https://github.com/sebh/UnrealEngineSkyAtmosphere
 
+mod changes;
 mod environment;
+pub(crate) use environment::AtmosphereEnvironmentMapState;
 mod node;
 pub mod resources;
 
@@ -190,6 +192,7 @@ impl Plugin for AtmospherePlugin {
                     prepare_atmosphere_probe_bind_groups.in_set(RenderSystems::PrepareBindGroups),
                     prepare_atmosphere_transforms.in_set(RenderSystems::PrepareResources),
                     prepare_atmosphere_bind_groups.in_set(RenderSystems::PrepareBindGroups),
+                    changes::update_atmosphere_lut_state.in_set(RenderSystems::PrepareBindGroups),
                     prepare_atmosphere_buffers.in_set(RenderSystems::PrepareResources),
                 ),
             )
@@ -228,6 +231,7 @@ pub fn extract_atmosphere(
                 GpuAtmosphereSettings,
                 GpuAtmosphere,
                 AtmosphereTextures,
+                changes::AtmosphereLutState,
                 AtmosphereTransformsOffset,
                 RenderSkyPipelineId,
                 AtmosphereBindGroups,
