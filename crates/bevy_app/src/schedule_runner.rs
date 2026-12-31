@@ -46,6 +46,9 @@ impl Default for RunMode {
 /// typically, the `winit` event loop
 /// (see [`WinitPlugin`](https://docs.rs/bevy/latest/bevy/winit/struct.WinitPlugin.html))
 /// executes the schedule making [`ScheduleRunnerPlugin`] unnecessary.
+///
+/// In [`RunMode::Loop`] the runner takes its end for that of the process, and [leaves](App::leave) the app: its world
+/// is not dropped. A process that runs one app after the other this way keeps the memory of each.
 #[derive(Default)]
 pub struct ScheduleRunnerPlugin {
     /// Determines whether the [`Schedule`](bevy_ecs::schedule::Schedule) is run once or repeatedly.
@@ -163,7 +166,10 @@ impl Plugin for ScheduleRunnerPlugin {
                                     bevy_platform::thread::sleep(delay);
                                 }
                                 Ok(None) => continue,
-                                Err(exit) => return exit,
+                                Err(exit) => {
+                                    app.leave();
+                                    return exit;
+                                }
                             }
                         },
                     }

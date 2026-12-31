@@ -350,6 +350,8 @@ impl Plugin for LogPlugin {
                     }))
                     .build();
                 app.insert_resource(FlushGuard(SyncView::new(guard)));
+                // The end of the trace is written when the guard is dropped.
+                app.add_exit_task(|world| drop(world.remove_resource::<FlushGuard>()));
                 chrome_layer
             };
 

@@ -25,6 +25,7 @@ extern crate alloc;
 extern crate self as bevy_app;
 
 mod app;
+mod exit;
 mod hierarchy;
 mod main_schedule;
 mod panic_handler;
