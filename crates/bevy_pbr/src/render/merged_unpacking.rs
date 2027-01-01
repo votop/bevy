@@ -44,18 +44,12 @@ pub struct MergedUnpacking {
     pipelines: Option<Pipelines>,
     /// What each workgroup works for.
     groups: RawBufferVec<UVec4>,
-    allocation: Dispatches,
-    unpacking: Dispatches,
-    /// Those of the frame before: `collect_buffers_for_phase` takes two sets of buffers in turn, so the bind groups that
-    /// can be kept are those of two frames ago.
-    earlier_allocation: Dispatches,
-    earlier_unpacking: Dispatches,
+    allocation: HashMap<SceneUnpackingBuffersKey, Vec<Dispatch>>,
+    unpacking: HashMap<SceneUnpackingBuffersKey, Vec<Dispatch>>,
     /// Workgroups the card takes in one dispatch.
     most_workgroups: u32,
     is_ready: bool,
 }
-
-type Dispatches = HashMap<SceneUnpackingBuffersKey, Vec<Dispatch>>;
 
 struct Pipelines {
     allocation_layout: BindGroupLayoutDescriptor,
@@ -99,8 +93,6 @@ impl FromWorld for MergedUnpacking {
             groups,
             allocation: HashMap::default(),
             unpacking: HashMap::default(),
-            earlier_allocation: HashMap::default(),
-            earlier_unpacking: HashMap::default(),
             most_workgroups,
             is_ready: false,
         }
@@ -362,16 +354,14 @@ pub fn prepare_merged_unpacking(
     ) else {
         merged.allocation.clear();
         merged.unpacking.clear();
-        merged.earlier_allocation.clear();
-        merged.earlier_unpacking.clear();
         return;
     };
-    let mut kept = keep(&mut merged.allocation, &mut merged.earlier_allocation);
+    let mut last = core::mem::take(&mut merged.allocation);
     for (key, planned) in allocation {
-        let mut kept = kept.remove(&key).unwrap_or_default().into_iter();
+        let mut last = last.remove(&key).unwrap_or_default().into_iter();
         let dispatches = planned.into_iter().map(|planned| {
             bound(
-                kept.next(),
+                last.next(),
                 &planned,
                 groups,
                 allocation_sets,
@@ -392,11 +382,11 @@ pub fn prepare_merged_unpacking(
         });
         merged.allocation.insert(key, dispatches.collect());
     }
-    let mut kept = keep(&mut merged.unpacking, &mut merged.earlier_unpacking);
+    let mut last = core::mem::take(&mut merged.unpacking);
     for (key, planned) in unpacking {
-        let mut kept = kept.remove(&key).unwrap_or_default().into_iter();
+        let mut last = last.remove(&key).unwrap_or_default().into_iter();
         let dispatches = planned.into_iter().map(|planned| {
-            bound(kept.next(), &planned, groups, unpacking_sets, 3, |arrays| {
+            bound(last.next(), &planned, groups, unpacking_sets, 3, |arrays| {
                 device.create_bind_group(
                     "merged bin unpacking bind group",
                     &cache.get_bind_group_layout(&pipelines.unpacking_layout),
@@ -425,15 +415,10 @@ fn table<'a>(groups: &'a Buffer, planned: &Planned) -> BindingResource<'a> {
     })
 }
 
-/// Makes room for the dispatches of a new frame, and gives those of two frames ago.
-fn keep(last: &mut Dispatches, earlier: &mut Dispatches) -> Dispatches {
-    core::mem::replace(earlier, core::mem::take(last))
-}
-
-/// The dispatch kept from an earlier frame when it reads the same buffers, else a new one. `arrays` is how many buffers of each
+/// The dispatch of the last frame when it reads the same buffers, else a new one. `arrays` is how many buffers of each
 /// batch set it reads: its bins, then its instances and the places of its bins.
 fn bound(
-    kept: Option<Dispatch>,
+    last: Option<Dispatch>,
     planned: &Planned,
     groups: &Buffer,
     batch_sets: &Buffer,
@@ -444,12 +429,12 @@ fn bound(
     for array in 0..arrays {
         buffers.extend(planned.jobs.iter().map(|job| own(job, array).id()));
     }
-    if let Some(kept) = kept
-        && kept.buffers == buffers
-        && kept.first_group == planned.first_group
-        && kept.workgroups == planned.workgroups
+    if let Some(last) = last
+        && last.buffers == buffers
+        && last.first_group == planned.first_group
+        && last.workgroups == planned.workgroups
     {
-        return kept;
+        return last;
     }
     let bindings: Vec<Vec<BufferBinding>> = (0..arrays)
         .map(|array| {
@@ -477,33 +462,7 @@ fn own(job: &SceneUnpackingJob, array: usize) -> &Buffer {
 
 #[cfg(test)]
 mod tests {
-    use core::any::TypeId;
-
-    use bevy_render::{sync_world::MainEntity, view::RetainedViewEntity};
-
     use super::*;
-
-    /// The buffers of a frame are those of two frames ago, never those of the last.
-    #[test]
-    fn what_is_kept_comes_from_two_frames_ago() {
-        let mut last = Dispatches::default();
-        let mut earlier = Dispatches::default();
-        let key = |view: u32| SceneUnpackingBuffersKey {
-            phase: TypeId::of::<()>(),
-            view: RetainedViewEntity::new(MainEntity::from(Entity::PLACEHOLDER), None, view),
-        };
-        let mut kept = Vec::new();
-        for frame in 0..4 {
-            let old = keep(&mut last, &mut earlier);
-            kept.push(
-                old.keys()
-                    .map(|key| key.view.subview_index)
-                    .collect::<Vec<_>>(),
-            );
-            last.insert(key(frame), Vec::new());
-        }
-        assert_eq!(kept, [vec![], vec![], vec![0], vec![1]]);
-    }
 
     /// How many batch sets and workgroups each dispatch has.
     fn told(dispatches: &[Vec<Share>]) -> Vec<(usize, u32)> {
