@@ -2691,14 +2691,9 @@ pub fn queue_shadows(
     let queue_view = |light_entity: &LightEntity,
                       extracted_view_light: &ExtractedView,
                       view_light_render_layers: &RenderLayers,
+                      specialized_pipelines: &SpecializedShadowMaterialViewPipelineCache,
                       shadow_phase: &mut BinnedRenderPhase<Shadow>,
                       view_pending_shadow_queues: &mut ViewPendingQueues| {
-        let Some(view_specialized_material_pipeline_cache) =
-            specialized_material_pipeline_cache.get(&extracted_view_light.retained_view_entity)
-        else {
-            return;
-        };
-
         let visible_entities = get_shadow_map_visible_entities(
             &shadow_map_visible_entities_query,
             light_entity,
@@ -2724,7 +2719,7 @@ pub fn queue_shadows(
             &mut mesh_instances_queued_this_iteration_scratch_space.borrow_local_mut(),
         ) {
             let Some(&(pipeline_id, draw_function, is_depth_only_opaque)) =
-                view_specialized_material_pipeline_cache.get(main_entity)
+                specialized_pipelines.get(main_entity)
             else {
                 continue;
             };
@@ -2814,6 +2809,11 @@ pub fn queue_shadows(
             let Some(shadow_phase) = shadow_phases.remove(view) else {
                 continue;
             };
+            // Asked for before the pending queue: `specialize_shadows` makes neither for a view
+            // whose light has no key yet.
+            let Some(specialized_pipelines) = specialized_material_pipeline_cache.get(view) else {
+                continue;
+            };
             let pending_queues = pending_queues.remove(view).expect(
                 "View pending shadow queues should have been created in `specialize_shadows`",
             );
@@ -2823,6 +2823,7 @@ pub fn queue_shadows(
                     light_entity,
                     extracted_view_light,
                     render_layers,
+                    specialized_pipelines,
                     shadow_phase,
                     pending_queues,
                 );
