@@ -773,6 +773,7 @@ pub(super) fn encode_ray_tracing_pass(
         },
 
         intermediate_trackers: Tracker::new(
+            &device.tracker_pool,
             device.ordered_buffer_usages,
             device.ordered_texture_usages,
         ),

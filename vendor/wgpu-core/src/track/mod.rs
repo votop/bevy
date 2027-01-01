@@ -620,8 +620,18 @@ impl DeviceTracker {
     }
 }
 
+/// The tables of trackers that are no longer used, for the next ones.
+///
+/// They have an entry for each buffer and each texture of the device, and each command encoder and
+/// each compute pass needs some: on a device with thousands of textures, making them anew took
+/// longer than the commands themselves.
+pub(crate) type TrackerPool = Arc<Mutex<Vec<(BufferTracker, TextureTracker)>>>;
+
 /// A full double sided tracker used by CommandBuffers.
 pub(crate) struct Tracker {
+    /// Where the tables of `buffers` and `textures` go back to.
+    pool: TrackerPool,
+
     /// Buffers used within this command buffer.
     ///
     /// For compute passes, this only includes buffers actually used by the
@@ -655,14 +665,39 @@ pub(crate) struct Tracker {
     pub query_sets: QuerySetTracker,
 }
 
+impl Drop for Tracker {
+    fn drop(&mut self) {
+        self.buffers.clear();
+        self.textures.clear();
+        // The emptied trackers that take their place here have no tables.
+        let buffers = BufferTracker::new(wgt::BufferUses::empty());
+        let textures = TextureTracker::new(wgt::TextureUses::empty());
+        self.pool.lock().push((
+            mem::replace(&mut self.buffers, buffers),
+            mem::replace(&mut self.textures, textures),
+        ));
+    }
+}
+
 impl Tracker {
+    /// A tracker with the tables of one that is no longer used, if there is any in the pool.
     pub fn new(
+        pool: &TrackerPool,
         ordered_buffer_usages: wgt::BufferUses,
         ordered_texture_usages: wgt::TextureUses,
     ) -> Self {
+        // All the trackers of a pool are of one device, whose ordered usages never change.
+        let pooled = pool.lock().pop();
+        let (buffers, textures) = pooled.unwrap_or_else(|| {
+            (
+                BufferTracker::new(ordered_buffer_usages),
+                TextureTracker::new(ordered_texture_usages),
+            )
+        });
         Self {
-            buffers: BufferTracker::new(ordered_buffer_usages),
-            textures: TextureTracker::new(ordered_texture_usages),
+            pool: pool.clone(),
+            buffers,
+            textures,
             blas_s: BlasTracker::new(),
             tlas_s: StatelessTracker::new(),
             views: StatelessTracker::new(),

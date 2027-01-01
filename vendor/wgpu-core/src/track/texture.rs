@@ -476,6 +476,15 @@ impl TextureTracker {
         }
     }
 
+    /// Forgets every texture, and keeps the tables for the next use. The states left in them are
+    /// never read: that of a texture is written when it becomes a member.
+    pub fn clear(&mut self) {
+        self.start_set.complex.clear();
+        self.end_set.complex.clear();
+        self.metadata.clear_members();
+        self.temp.clear();
+    }
+
     fn tracker_assert_in_bounds(&self, index: usize) {
         self.metadata.tracker_assert_in_bounds(index);
         self.start_set.tracker_assert_in_bounds(index);

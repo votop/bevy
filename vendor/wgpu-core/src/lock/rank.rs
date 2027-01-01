@@ -137,6 +137,7 @@ define_lock_ranks! {
         DEVICE_DEFERRED_DESTROY,
         DEVICE_LOST_CLOSURE,
         SHARED_TRACKER_INDEX_ALLOCATOR_INNER,
+        DEVICE_TRACKER_POOL,
     }
     rank DEVICE_SNATCHABLE_LOCK "Device::snatchable_lock" followed by {
         BUFFER_MAP_STATE,
@@ -155,6 +156,7 @@ define_lock_ranks! {
         DEVICE_USAGE_SCOPES,
         QUERY_SET_INITIALIZED_SLOTS,
         SHARED_TRACKER_INDEX_ALLOCATOR_INNER,
+        DEVICE_TRACKER_POOL,
         TEXTURE_BIND_GROUPS,
         TEXTURE_CLEAR_MODE,
         TEXTURE_INITIALIZATION_STATUS,
@@ -175,6 +177,7 @@ define_lock_ranks! {
         QUERY_SET_INITIALIZED_SLOTS,
         RESOURCE_POOL_INNER,
         SHARED_TRACKER_INDEX_ALLOCATOR_INNER,
+        DEVICE_TRACKER_POOL,
         TEXTURE_CLEAR_MODE,
         TEXTURE_INITIALIZATION_STATUS,
         TLAS_BUILT_INDEX,
@@ -190,6 +193,7 @@ define_lock_ranks! {
         DEVICE_TRACE,
         DEVICE_USAGE_SCOPES,
         SHARED_TRACKER_INDEX_ALLOCATOR_INNER,
+        DEVICE_TRACKER_POOL,
     }
     rank QUEUE_PENDING_WRITES "Queue::pending_writes" followed by {
         BUFFER_MAP_STATE,
@@ -198,6 +202,7 @@ define_lock_ranks! {
         BUFFER_INITIALIZATION_STATUS,
         TEXTURE_INITIALIZATION_STATUS,
         SHARED_TRACKER_INDEX_ALLOCATOR_INNER,
+        DEVICE_TRACKER_POOL,
     }
     rank DEVICE_TRACKERS "Device::trackers" followed by {
         BUFFER_BIND_GROUPS,
@@ -219,6 +224,7 @@ define_lock_ranks! {
         DEVICE_TRACE,
         RESOURCE_POOL_INNER,
         SHARED_TRACKER_INDEX_ALLOCATOR_INNER,
+        DEVICE_TRACKER_POOL,
         TEXTURE_CLEAR_MODE,
     }
     rank BLAS_COMPACTION_STATE "Blas::compaction_state" followed by {
@@ -228,9 +234,11 @@ define_lock_ranks! {
         BUFFER_INITIALIZATION_STATUS,
         DEVICE_TRACE,
         SHARED_TRACKER_INDEX_ALLOCATOR_INNER,
+        DEVICE_TRACKER_POOL,
     }
     rank COMMAND_ALLOCATOR_FREE_ENCODERS "CommandAllocator::free_encoders" followed by {
         SHARED_TRACKER_INDEX_ALLOCATOR_INNER,
+        DEVICE_TRACKER_POOL,
     }
     rank TLAS_BUILT_INDEX "Tlas::built_index" followed by {
         TLAS_DEPENDENCIES,
@@ -247,6 +255,7 @@ define_lock_ranks! {
     rank DEVICE_DEFERRED_DESTROY "Device::deferred_destroy" followed by { }
     rank DEVICE_LOST_CLOSURE "Device::device_lost_closure" followed by { }
     rank DEVICE_TRACE "Device::trace" followed by { }
+    rank DEVICE_TRACKER_POOL "Device::tracker_pool" followed by { }
     rank DEVICE_USAGE_SCOPES "Device::usage_scopes" followed by { }
     rank QUERY_SET_INITIALIZED_SLOTS "QuerySet::initialized_slots" followed by { }
     rank RESOURCE_POOL_INNER "ResourcePool::inner" followed by { }
