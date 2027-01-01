@@ -26,6 +26,7 @@ use bevy_ecs::{
 use bevy_encase_derive::ShaderType;
 pub use bevy_mesh::*;
 use bevy_shader::load_shader_library;
+use bevy_tasks::{AsyncComputeTaskPool, TaskPool};
 use bytemuck::{Pod, Zeroable};
 use glam::{Vec3, Vec4};
 use wgpu::IndexFormat;
@@ -52,9 +53,10 @@ impl Plugin for MeshRenderAssetPlugin {
 
         render_app
             .init_resource::<MeshVertexBufferLayouts>()
+            .init_resource::<UploadedMeshes>()
             .add_systems(
                 Render,
-                prepare_mesh_metadata_fallback_buffer
+                (prepare_mesh_metadata_fallback_buffer, drop_uploaded_meshes)
                     .in_set(RenderSystems::PrepareAssets)
                     .after(prepare_assets::<RenderMesh>),
             );
@@ -82,6 +84,24 @@ impl Plugin for MeshRenderAssetPlugin {
         #[cfg(feature = "morph")]
         crate::GpuResourceAppExt::init_gpu_resource::<RenderMorphTargetAllocator>(render_app);
     }
+}
+
+/// The meshes of this frame whose data is on the GPU, for [`drop_uploaded_meshes`].
+#[derive(Resource, Default)]
+pub struct UploadedMeshes(Vec<Mesh>);
+
+/// Gives back the memory of the meshes that were uploaded, on another thread.
+///
+/// In a world that streams in, this took most of the time of [`prepare_assets`]: the vertices of
+/// a mesh are large blocks, which other threads allocate at that moment.
+pub fn drop_uploaded_meshes(mut uploaded: ResMut<UploadedMeshes>) {
+    if uploaded.0.is_empty() {
+        return;
+    }
+    let meshes = core::mem::take(&mut uploaded.0);
+    AsyncComputeTaskPool::get_or_init(TaskPool::default)
+        .spawn(async move { drop(meshes) })
+        .detach();
 }
 
 #[derive(Resource)]
@@ -196,6 +216,7 @@ impl RenderAsset for RenderMesh {
         SRes<RenderDevice>,
         SRes<RenderQueue>,
         SResMut<MeshVertexBufferLayouts>,
+        SResMut<UploadedMeshes>,
         (),
     );
     #[cfg(feature = "morph")]
@@ -203,6 +224,7 @@ impl RenderAsset for RenderMesh {
         SRes<RenderDevice>,
         SRes<RenderQueue>,
         SResMut<MeshVertexBufferLayouts>,
+        SResMut<UploadedMeshes>,
         SResMut<RenderMorphTargetAllocator>,
     );
 
@@ -240,6 +262,7 @@ impl RenderAsset for RenderMesh {
             _render_device,
             _render_queue,
             mesh_vertex_buffer_layouts,
+            uploaded_meshes,
             _render_morph_targets_allocator,
         ): &mut SystemParamItem<Self::Param>,
         _: Option<&Self>,
@@ -281,7 +304,7 @@ impl RenderAsset for RenderMesh {
             );
         }
 
-        Ok(RenderMesh {
+        let render_mesh = RenderMesh {
             vertex_count: mesh.count_vertices() as u32,
             aabb_center: match mesh.get_aabb() {
                 Some(aabb) => aabb.center.into(),
@@ -290,12 +313,14 @@ impl RenderAsset for RenderMesh {
             buffer_info,
             key_bits,
             layout: mesh_vertex_buffer_layout,
-        })
+        };
+        uploaded_meshes.0.push(mesh);
+        Ok(render_mesh)
     }
 
     fn unload_asset(
         _mesh_id: AssetId<Self::SourceAsset>,
-        (_, _, _, _render_morph_targets_allocator): &mut SystemParamItem<Self::Param>,
+        (_, _, _, _, _render_morph_targets_allocator): &mut SystemParamItem<Self::Param>,
     ) {
         // Free the morph target images if necessary.
         #[cfg(feature = "morph")]
