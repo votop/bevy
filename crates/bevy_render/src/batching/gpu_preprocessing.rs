@@ -1351,9 +1351,11 @@ pub struct SceneUnpackingBuffers {
 
 impl Default for SceneUnpackingBuffers {
     fn default() -> Self {
-        let mut uniform_allocation_metadata = RawBufferVec::new(BufferUsages::UNIFORM);
+        let mut uniform_allocation_metadata =
+            RawBufferVec::new(BufferUsages::UNIFORM | BufferUsages::STORAGE);
         uniform_allocation_metadata.set_label(Some("uniform allocation metadata buffer"));
-        let mut bin_unpacking_metadata = RawBufferVec::new(BufferUsages::UNIFORM);
+        let mut bin_unpacking_metadata =
+            RawBufferVec::new(BufferUsages::UNIFORM | BufferUsages::STORAGE);
         bin_unpacking_metadata.set_label(Some("bin unpacking metadata buffer"));
         SceneUnpackingBuffers {
             uniform_allocation_metadata,
