@@ -1392,15 +1392,19 @@ pub fn extract_wireframe_entities_that_need_specializations_removed(
 pub fn check_wireframe_entities_needing_specialization(
     needs_specialization: Query<
         Entity,
-        Or<(
-            Changed<Mesh3d>,
-            AssetChanged<Mesh3d>,
-            Changed<Mesh3dWireframe>,
-            AssetChanged<Mesh3dWireframe>,
-            Changed<WireframeLineWidth>,
-            Changed<WireframeTopology>,
-            Changed<WireframeXray>,
-        )>,
+        (
+            Or<(
+                Changed<Mesh3d>,
+                AssetChanged<Mesh3d>,
+                Changed<Mesh3dWireframe>,
+                AssetChanged<Mesh3dWireframe>,
+                Changed<WireframeLineWidth>,
+                Changed<WireframeTopology>,
+                Changed<WireframeXray>,
+            )>,
+            // Without this every mesh of the world is asked, at each frame in which one came.
+            With<Mesh3dWireframe>,
+        ),
     >,
     wireframe_entities: Query<Entity, With<Mesh3dWireframe>>,
     config: Res<WireframeConfig>,
