@@ -79,7 +79,10 @@ use crate::{
     PreviousMeshInputUniform,
 };
 
-use super::{ShadowView, ViewLightEntities};
+use super::{
+    merged_unpacking::{prepare_merged_unpacking, MergedUnpacking},
+    ShadowView, ViewLightEntities,
+};
 
 /// The GPU workgroup size.
 const WORKGROUP_SIZE: usize = 64;
@@ -506,6 +509,7 @@ impl Plugin for GpuMeshPreprocessPlugin {
         embedded_asset!(app, "build_indirect_params.wesl");
         embedded_asset!(app, "unpack_bins.wesl");
         embedded_asset!(app, "allocate_uniforms.wesl");
+        embedded_asset!(app, "merged_unpacking.wesl");
     }
 
     fn finish(&self, app: &mut App) {
@@ -524,6 +528,7 @@ impl Plugin for GpuMeshPreprocessPlugin {
             .init_gpu_resource::<BinUnpackingBindGroups>()
             .init_gpu_resource::<UniformAllocationBindGroups>()
             .init_gpu_resource::<PreprocessPipelines>()
+            .init_gpu_resource::<MergedUnpacking>()
             .init_gpu_resource::<SpecializedComputePipelines<PreprocessPipeline>>()
             .init_gpu_resource::<SpecializedComputePipelines<ResetIndirectBatchSetsPipeline>>()
             .init_gpu_resource::<SpecializedComputePipelines<BuildIndirectParametersPipeline>>()
@@ -536,6 +541,9 @@ impl Plugin for GpuMeshPreprocessPlugin {
                 (
                     clear_scene_unpacking_buffers.in_set(RenderSystems::PrepareResources),
                     prepare_preprocess_pipelines.in_set(RenderSystems::Prepare),
+                    prepare_merged_unpacking
+                        .in_set(RenderSystems::PrepareBindGroups)
+                        .before(prepare_preprocess_bind_groups),
                     prepare_preprocess_bind_groups
                         .run_if(resource_exists::<BatchedInstanceBuffers<
                             MeshUniform,
@@ -603,6 +611,7 @@ pub fn allocate_uniforms(
     pipeline_cache: Res<PipelineCache>,
     preprocess_pipelines: Res<PreprocessPipelines>,
     uniform_allocation_bind_groups: Res<UniformAllocationBindGroups>,
+    merged: Res<MergedUnpacking>,
     mut render_context: RenderContext,
 ) {
     let diagnostics = render_context.diagnostic_recorder();
@@ -669,6 +678,13 @@ pub fn allocate_uniforms(
                 view: view.retained_view_entity,
             };
 
+            // The batch sets that one dispatch can take together.
+            merged.run_allocation(
+                &mut compute_pass,
+                &pipeline_cache,
+                &uniform_allocation_buffers_key,
+            );
+
             // Fetch the bind groups for this (view, phase) combination.
             let Some(phase_uniform_allocation_bind_groups) =
                 uniform_allocation_bind_groups.get(&uniform_allocation_buffers_key)
@@ -728,6 +744,7 @@ pub fn unpack_bins(
     pipeline_cache: Res<PipelineCache>,
     preprocess_pipelines: Res<PreprocessPipelines>,
     bin_unpacking_bind_groups: Res<BinUnpackingBindGroups>,
+    merged: Res<MergedUnpacking>,
     mut render_context: RenderContext,
 ) {
     let diagnostics = render_context.diagnostic_recorder();
@@ -752,8 +769,6 @@ pub fn unpack_bins(
         && let Some(bin_unpacking_pipeline) =
             pipeline_cache.get_compute_pipeline(bin_unpacking_pipeline_id)
     {
-        compute_pass.set_pipeline(bin_unpacking_pipeline);
-
         // Loop over each view…
         for view_entity in all_views {
             let Ok(view) = view_query.get(view_entity) else {
@@ -766,6 +781,14 @@ pub fn unpack_bins(
                     phase: *phase_type_id,
                     view: view.retained_view_entity,
                 };
+
+                // All batch sets together, once the shader for that is compiled.
+                merged.run_unpacking(
+                    &mut compute_pass,
+                    &pipeline_cache,
+                    &scene_unpacking_buffers_key,
+                );
+                compute_pass.set_pipeline(bin_unpacking_pipeline);
 
                 // Fetch the bind groups for this (view, phase) combination.
                 let Some(phase_bin_unpacking_bind_groups) =
@@ -2249,7 +2272,10 @@ pub fn prepare_preprocess_bind_groups(
     previous_view_uniforms: Res<PreviousViewUniforms>,
     mut pipelines: ResMut<PreprocessPipelines>,
     mut bin_unpacking_bind_groups: ResMut<BinUnpackingBindGroups>,
-    mut uniform_allocation_bind_groups: ResMut<UniformAllocationBindGroups>,
+    (mut uniform_allocation_bind_groups, merged): (
+        ResMut<UniformAllocationBindGroups>,
+        Res<MergedUnpacking>,
+    ),
 ) {
     // Clear out old bind groups, since they may refer to stale metadata.
     bin_unpacking_bind_groups.clear();
@@ -2404,6 +2430,7 @@ pub fn prepare_preprocess_bind_groups(
     // (`unpack_bins`) and uniform allocation (`allocate_uniforms`) shaders.
     for (_, view) in &views {
         create_bin_unpacking_bind_groups(
+            &merged,
             &mut bin_unpacking_bind_groups,
             &render_device,
             &pipeline_cache,
@@ -2414,6 +2441,7 @@ pub fn prepare_preprocess_bind_groups(
             &view.retained_view_entity,
         );
         create_uniform_allocation_bind_groups(
+            &merged,
             &mut uniform_allocation_bind_groups,
             &render_device,
             &pipeline_cache,
@@ -3376,6 +3404,7 @@ fn create_build_indirect_parameters_bind_groups(
 /// Creates all bind groups needed to run the `unpack_bins` shader for all the
 /// phases for a single view.
 fn create_bin_unpacking_bind_groups(
+    merged: &MergedUnpacking,
     bin_unpacking_bind_groups: &mut BinUnpackingBindGroups,
     render_device: &RenderDevice,
     pipeline_cache: &PipelineCache,
@@ -3441,6 +3470,7 @@ fn create_bin_unpacking_bind_groups(
                     Some(indexed_work_item_buffer) => view_phase_bin_unpacking_buffers
                         .indexed_unpacking_jobs
                         .iter()
+                        .filter(|_| !merged.unpacks())
                         .map(|job| {
                             create_bin_unpacking_bind_group(
                                 render_device,
@@ -3462,6 +3492,7 @@ fn create_bin_unpacking_bind_groups(
                     Some(non_indexed_work_item_buffer) => view_phase_bin_unpacking_buffers
                         .non_indexed_unpacking_jobs
                         .iter()
+                        .filter(|_| !merged.unpacks())
                         .map(|job| {
                             create_bin_unpacking_bind_group(
                                 render_device,
@@ -3553,6 +3584,7 @@ fn create_bin_unpacking_bind_group(
 /// Creates all bind groups needed to run the `allocate_uniforms` shader for all
 /// the phases for a single view.
 fn create_uniform_allocation_bind_groups(
+    merged: &MergedUnpacking,
     uniform_allocation_bind_groups: &mut UniformAllocationBindGroups,
     render_device: &RenderDevice,
     pipeline_cache: &PipelineCache,
@@ -3592,6 +3624,7 @@ fn create_uniform_allocation_bind_groups(
                         view_phase_bin_unpacking_buffers
                             .indexed_unpacking_jobs
                             .iter()
+                            .filter(|job| !merged.allocates(job))
                             .map(|job| {
                                 create_uniform_allocation_bind_group(
                                     render_device,
@@ -3616,6 +3649,7 @@ fn create_uniform_allocation_bind_groups(
                         view_phase_bin_unpacking_buffers
                             .non_indexed_unpacking_jobs
                             .iter()
+                            .filter(|job| !merged.allocates(job))
                             .map(|job| {
                                 create_uniform_allocation_bind_group(
                                     render_device,
