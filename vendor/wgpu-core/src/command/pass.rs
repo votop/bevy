@@ -123,6 +123,15 @@ pub(crate) struct PassState<'scope, 'snatch_guard, 'cmd_enc> {
 
     pub(crate) binder: Binder,
 
+    /// Bind groups this pass has set, and those it has used.
+    ///
+    /// What a bind group needs is the same each time in a pass. One that holds thousands of
+    /// textures, as those of bindless materials do, is set hundreds of times in a pass that goes
+    /// back and forth between a few of them: its resources are gone over the first time only.
+    /// The tracker of the encoder keeps them alive, so that no other bind group takes their index.
+    pub(crate) bind_groups_set: FastHashSet<TrackerIndex>,
+    pub(crate) bind_groups_used: FastHashSet<TrackerIndex>,
+
     pub(crate) temp_offsets: Vec<u32>,
 
     pub(crate) dynamic_offset_count: usize,
@@ -175,13 +184,17 @@ where
         // render passes, and is used to fail submission of the command buffer if
         // any resource in any of the bind groups has been destroyed, whether or
         // not the bind group is actually used by the pipeline.
-        let bind_group = state.base.tracker.bind_groups.insert_single(bind_group);
+        let is_first_time = state.bind_groups_set.insert(bind_group.tracker_index());
+        if is_first_time {
+            let bind_groups = &mut state.base.tracker.bind_groups;
+            bind_groups.insert_single(bind_group.clone());
+        }
 
         bind_group.same_device(device)?;
 
         bind_group.validate_dynamic_bindings(index, &state.temp_offsets)?;
 
-        if merge_bind_groups {
+        if merge_bind_groups && is_first_time {
             // Merge the bind group's resources into the tracker. We only do this
             // for render passes. For compute passes it is done per dispatch in
             // [`flush_bindings`].
@@ -194,7 +207,7 @@ where
 
         state
             .binder
-            .assign_group(index as usize, bind_group, &state.temp_offsets);
+            .assign_group(index as usize, &bind_group, &state.temp_offsets);
     } else {
         if !state.temp_offsets.is_empty() {
             return Err(BindError::DynamicOffsetCountNotZero {
@@ -222,33 +235,38 @@ pub(super) fn flush_bindings_helper(
     let pipeline_layout = state.binder.pipeline_layout.as_ref().unwrap();
 
     for (i, bind_group, dynamic_offsets) in entries {
-        state.base.buffer_memory_init_actions.extend(
-            bind_group.buffer_init_actions.iter().filter_map(|action| {
-                action
-                    .buffer
-                    .initialization_status
-                    .read()
-                    .check_action(action)
-            }),
-        );
-        for action in bind_group.texture_init_actions.iter() {
-            state.pending_discard_init_fixups.extend(
-                state
-                    .base
-                    .texture_memory_actions
-                    .register_init_action(action, None),
+        let raw_bg = if state.bind_groups_used.insert(bind_group.tracker_index()) {
+            state.base.buffer_memory_init_actions.extend(
+                bind_group.buffer_init_actions.iter().filter_map(|action| {
+                    action
+                        .buffer
+                        .initialization_status
+                        .read()
+                        .check_action(action)
+                }),
             );
-        }
+            for action in bind_group.texture_init_actions.iter() {
+                state.pending_discard_init_fixups.extend(
+                    state
+                        .base
+                        .texture_memory_actions
+                        .register_init_action(action, None),
+                );
+            }
 
-        let used_resource = bind_group
-            .used
-            .acceleration_structures
-            .into_iter()
-            .map(|tlas| crate::ray_tracing::AsAction::BindTlas(tlas.clone()));
+            let used_resource = bind_group
+                .used
+                .acceleration_structures
+                .into_iter()
+                .map(|tlas| crate::ray_tracing::AsAction::BindTlas(tlas.clone()));
 
-        state.base.as_actions.extend(used_resource);
+            state.base.as_actions.extend(used_resource);
 
-        let raw_bg = bind_group.try_raw(state.base.snatch_guard)?;
+            bind_group.try_raw(state.base.snatch_guard)?
+        } else {
+            // Nothing can have been destroyed since the first time: the guard is still held.
+            bind_group.raw_of_valid(state.base.snatch_guard)?
+        };
         unsafe {
             state.base.raw_encoder.set_bind_group(
                 pipeline_layout

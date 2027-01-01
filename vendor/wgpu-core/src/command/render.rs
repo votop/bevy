@@ -2358,6 +2358,9 @@ pub(super) fn encode_render_pass(
                 scope: device.new_usage_scope(),
                 binder: Binder::new(),
 
+                bind_groups_set: Default::default(),
+                bind_groups_used: Default::default(),
+
                 temp_offsets: Vec::new(),
                 dynamic_offset_count: 0,
 
