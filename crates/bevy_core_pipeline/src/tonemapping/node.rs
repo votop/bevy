@@ -63,20 +63,20 @@ pub fn tonemapping(
     let destination = post_process.destination;
 
     let tonemapping = view_tonemapping_pipeline.method;
+    let lut_bindings = get_lut_bindings(
+        &gpu_images,
+        &tonemapping_luts,
+        &tonemapping,
+        &fallback_image,
+    );
     let valid = cache.get(&view_entity).is_some_and(|cached| {
         view_uniforms_id == cached.view_uniforms
             && source.id() == cached.source
-            && cached.lut != fallback_image.d3.texture_view.id()
+            // The table may be replaced at any time, and the fallback stands for one still loading.
+            && cached.lut == lut_bindings.0.id()
             && cached.tonemapping == tonemapping
     });
     if !valid {
-        let lut_bindings = get_lut_bindings(
-            &gpu_images,
-            &tonemapping_luts,
-            &tonemapping,
-            &fallback_image,
-        );
-
         let bind_group = ctx.render_device().create_bind_group(
             None,
             &pipeline_cache.get_bind_group_layout(&tonemapping_pipeline.texture_bind_group),
