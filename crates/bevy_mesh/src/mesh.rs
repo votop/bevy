@@ -22,6 +22,7 @@ use bevy_reflect::{std_traits::ReflectDefault, Reflect};
 use bevy_shape::{Aabb2d, Aabb3d, Triangle3d};
 use bytemuck::cast_slice;
 use core::hash::{Hash, Hasher};
+use core::ops::Range;
 use core::ptr;
 #[cfg(feature = "serialize")]
 use serde::{Deserialize, Serialize};
@@ -328,6 +329,34 @@ bitflags::bitflags! {
         const COMPRESS_TANGENT = 1 << 2;
         const COMPRESS_UV0 = 1 << 3;
         const COMPRESS_UV1 = 1 << 4;
+    }
+}
+
+/// Copies the values of one attribute to their place in each vertex.
+fn interleave_attribute<const SIZE: usize>(
+    vertices: &mut [u8],
+    vertex_size: usize,
+    place: Range<usize>,
+    values: &[u8],
+) {
+    let (values, _) = values.as_chunks::<SIZE>();
+    for (vertex, value) in vertices.chunks_exact_mut(vertex_size).zip(values) {
+        vertex[place.start..place.start + SIZE].copy_from_slice(value);
+    }
+}
+
+/// [`interleave_attribute`] for the sizes that few formats have.
+fn interleave_attribute_of_any_size(
+    vertices: &mut [u8],
+    vertex_size: usize,
+    place: Range<usize>,
+    values: &[u8],
+) {
+    for (vertex, value) in vertices
+        .chunks_exact_mut(vertex_size)
+        .zip(values.chunks_exact(place.len()))
+    {
+        vertex[place.clone()].copy_from_slice(value);
     }
 }
 
@@ -1397,13 +1426,21 @@ impl Mesh {
             let mut attribute_offset = 0;
             for &(attribute_size, bytes) in &attributes {
                 let bytes = &bytes[vertices.start * attribute_size..vertices.end * attribute_size];
-                for (vertex, attribute) in interleaved
-                    .chunks_exact_mut(vertex_size)
-                    .zip(bytes.chunks_exact(attribute_size))
-                {
-                    vertex[attribute_offset..attribute_offset + attribute_size]
-                        .copy_from_slice(attribute);
-                }
+                // With a size that is known here the copy of a value is one or two moves, and not a
+                // call: a mesh has millions of them.
+                let interleave = match attribute_size {
+                    4 => interleave_attribute::<4>,
+                    8 => interleave_attribute::<8>,
+                    12 => interleave_attribute::<12>,
+                    16 => interleave_attribute::<16>,
+                    _ => interleave_attribute_of_any_size,
+                };
+                interleave(
+                    interleaved,
+                    vertex_size,
+                    attribute_offset..attribute_offset + attribute_size,
+                    bytes,
+                );
                 attribute_offset += attribute_size;
             }
             slice
@@ -3255,16 +3292,34 @@ mod tests {
         let count = 600;
         let positions: Vec<[f32; 3]> = (0..count).map(|i| [i as f32, 1.0, 2.0]).collect();
         let uvs: Vec<[f32; 2]> = (0..count).map(|i| [-(i as f32), 0.5]).collect();
+        let colors: Vec<[f32; 4]> = (0..count).map(|i| [0.5, i as f32, 3.0, 1.0]).collect();
+        let small = MeshVertexAttribute::new("Small", 1000, wgpu_types::VertexFormat::Uint16);
+        let single = MeshVertexAttribute::new("Single", 1001, wgpu_types::VertexFormat::Float32);
         let mesh = Mesh::new(
             PrimitiveTopology::TriangleList,
             RenderAssetUsages::default(),
         )
         .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, positions)
-        .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, uvs);
+        .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, uvs)
+        .with_inserted_attribute(Mesh::ATTRIBUTE_COLOR, colors)
+        .with_inserted_attribute(
+            small,
+            VertexAttributeValues::Uint16((0..count).map(|i| i as u16).collect()),
+        )
+        .with_inserted_attribute(
+            single,
+            VertexAttributeValues::Float32((0..count).map(|i| i as f32 * 2.0).collect()),
+        );
 
         let expected: Vec<u8> = (0..count)
-            .flat_map(|i| [i as f32, 1.0, 2.0, -(i as f32), 0.5])
-            .flat_map(f32::to_ne_bytes)
+            .flat_map(|i| {
+                let i_f32 = i as f32;
+                let floats = [i_f32, 1.0, 2.0, -i_f32, 0.5, 0.5, i_f32, 3.0, 1.0];
+                let mut bytes: Vec<u8> = floats.into_iter().flat_map(f32::to_ne_bytes).collect();
+                bytes.extend((i as u16).to_ne_bytes());
+                bytes.extend((i_f32 * 2.0).to_ne_bytes());
+                bytes
+            })
             .collect();
         assert_eq!(mesh.create_packed_vertex_buffer_data(), expected);
     }
