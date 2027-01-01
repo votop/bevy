@@ -467,7 +467,9 @@ pub fn prepare_assets<A: RenderAsset>(
         let previous_asset = render_assets.remove(id);
 
         let write_bytes = if let Some(size) = A::byte_len(&extracted_asset) {
-            if bpf.exhausted() {
+            // What replaces an asset that is there does not wait: its users would draw nothing
+            // in the meantime, and flicker. It still counts towards the limit.
+            if bpf.exhausted() && previous_asset.is_none() {
                 prepare_next_frame.assets.push((id, extracted_asset));
                 continue;
             }
@@ -593,5 +595,65 @@ impl RenderAssetBytesPerFrameLimiter {
         } else {
             false
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bevy_asset::{uuid::Uuid, Asset};
+    use bevy_ecs::{system::RunSystemOnce, world::World};
+    use bevy_reflect::TypePath;
+
+    #[derive(Asset, TypePath, Clone)]
+    struct Source(u32);
+
+    struct Prepared(u32);
+
+    impl RenderAsset for Prepared {
+        type SourceAsset = Source;
+        type Param = ();
+
+        fn byte_len(_: &Source) -> Option<usize> {
+            Some(10)
+        }
+
+        fn prepare_asset(
+            source: Source,
+            _: AssetId<Source>,
+            _: &mut SystemParamItem<()>,
+            _: Option<&Self>,
+        ) -> Result<Self, PrepareAssetError<Source>> {
+            Ok(Self(source.0))
+        }
+    }
+
+    #[test]
+    fn an_asset_that_changes_is_there_even_past_the_limit_of_a_frame() {
+        let id = |number| AssetId::<Source>::Uuid {
+            uuid: Uuid::from_u128(number),
+        };
+        let (large, shown, new) = (id(1), id(2), id(3));
+        let mut world = World::new();
+        world.init_resource::<RenderAssets<Prepared>>();
+        world.init_resource::<PrepareNextFrameAssets<Prepared>>();
+        world.insert_resource(RenderAssetBytesPerFrameLimiter {
+            max_bytes: Some(1),
+            ..Default::default()
+        });
+        world
+            .resource_mut::<RenderAssets<Prepared>>()
+            .insert(shown, Prepared(1));
+        world.insert_resource(ExtractedAssets::<Prepared> {
+            extracted: vec![(large, Source(1)), (shown, Source(2)), (new, Source(1))],
+            ..Default::default()
+        });
+
+        world.run_system_once(prepare_assets::<Prepared>).unwrap();
+
+        let assets = world.resource::<RenderAssets<Prepared>>();
+        assert!(assets.get(large).is_some());
+        assert_eq!(assets.get(shown).map(|asset| asset.0), Some(2));
+        assert!(assets.get(new).is_none(), "what is new waits for its turn");
     }
 }
