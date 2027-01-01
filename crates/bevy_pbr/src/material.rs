@@ -1112,6 +1112,12 @@ pub(crate) fn specialize_material_meshes(
                     continue;
                 };
 
+                // What is drawn deferred has no part in the main passes, hence no use for a pipeline
+                // of theirs: `queue_material_meshes` leaves it out.
+                if is_drawn_deferred(&material.properties) {
+                    continue;
+                }
+
                 let mut mesh_pipeline_key_bits: MeshPipelineKey =
                     material.properties.mesh_pipeline_key_bits.downcast();
                 mesh_pipeline_key_bits.insert(alpha_mode_pipeline_key(
@@ -1552,6 +1558,15 @@ pub struct ShadowsDepthOnlyDrawFunction;
 pub struct PreparedMaterial {
     pub binding: MaterialBindingId,
     pub properties: Arc<MaterialProperties>,
+}
+
+/// Whether a material is drawn in the deferred prepass alone.
+fn is_drawn_deferred(properties: &MaterialProperties) -> bool {
+    properties.render_method == OpaqueRendererMethod::Deferred
+        && matches!(
+            properties.render_phase_type,
+            RenderPhaseType::Opaque | RenderPhaseType::AlphaMask
+        )
 }
 
 pub fn base_specialize(
