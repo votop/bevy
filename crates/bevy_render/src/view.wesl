@@ -93,6 +93,8 @@ struct View {
     /// associated with a camera, in which case it's the position of the primary
     /// camera.
     lod_view_world_position: vec3<f32>,
+    /// The radius over the distance from there under which a mesh is left out. 0 leaves nothing out.
+    least_size: f32,
     color_grading: ColorGrading,
     mip_bias: f32,
     frame_count: u32,

@@ -181,6 +181,7 @@ impl Plugin for ViewPlugin {
                 ExtractComponentPlugin::<OcclusionCulling>::default(),
                 ExtractResourcePlugin::<ManualDisplayTargets>::default(),
                 ExtractResourcePlugin::<HeldLodOrigin>::default(),
+                ExtractResourcePlugin::<LeastSize>::default(),
                 RenderVisibilityRangePlugin,
             ))
             .init_resource::<ManualDisplayTargets>();
@@ -721,6 +722,20 @@ impl ColorGrading {
 #[extract_app(RenderApp)]
 pub struct HeldLodOrigin(pub Option<Vec3>);
 
+/// How large a mesh must look to be drawn: its radius over its distance from the camera. What is smaller is left out on
+/// the card, mesh by mesh and place by place, where meshes are culled there. 0, the default, leaves nothing out.
+///
+/// The same measure holds for the shadow maps, from the camera they are made for and not from the light: a shadow is
+/// worth more than a few pixels to be seen, so they usually ask for more.
+#[derive(Resource, Clone, Copy, Debug, Default, PartialEq, ExtractResource)]
+#[extract_app(RenderApp)]
+pub struct LeastSize {
+    /// For what a camera draws.
+    pub drawn: f32,
+    /// For what throws a shadow.
+    pub casting: f32,
+}
+
 /// A resource, part of the render world, that stores the resolved origin for
 /// LOD selection for shadow maps of point and spot lights.
 #[derive(Default, Resource, Debug)]
@@ -783,6 +798,8 @@ pub struct ViewUniform {
     /// associated with a camera, in which case it's the position of the primary
     /// camera.
     pub lod_view_world_position: Vec3,
+    /// The radius over the distance from there under which a mesh is left out: see [`LeastSize`].
+    pub least_size: f32,
     pub color_grading: ColorGradingUniform,
     pub mip_bias: f32,
     pub frame_count: u32,
@@ -1219,6 +1236,7 @@ pub fn prepare_view_uniforms(
     frame_count: Res<FrameCount>,
     shadow_lod_origin: Option<Res<RenderShadowLodOrigin>>,
     held_lod_origin: Option<Res<HeldLodOrigin>>,
+    least_size: Option<Res<LeastSize>>,
 ) {
     let view_iter = views.iter();
     let view_count = view_iter.len();
@@ -1325,6 +1343,12 @@ pub fn prepare_view_uniforms(
                 main_pass_viewport,
                 frustum,
                 lod_view_world_position,
+                least_size: least_size
+                    .as_ref()
+                    .map_or(0.0, |size| match extracted_camera {
+                        Some(_) => size.drawn,
+                        None => size.casting,
+                    }),
                 color_grading: extracted_view.color_grading.clone().into(),
                 mip_bias: mip_bias.unwrap_or(&MipBias(0.0)).0,
                 is_held: u32::from(held.is_some() && extracted_camera.is_some()),

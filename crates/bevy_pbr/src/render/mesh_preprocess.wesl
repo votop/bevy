@@ -209,6 +209,19 @@ fn main(@builtin(global_invocation_id) global_invocation_id: vec3<u32>) {
         if (!view_frustum_intersects_obb(world_from_local, model_center, aabb_half_extents)) {
             return;
         }
+
+        // Leave it out if it is too small to be seen from the camera.
+        if (view.least_size > 0.0) {
+            let largest_scale = max(
+                length(world_from_local[0].xyz),
+                max(length(world_from_local[1].xyz), length(world_from_local[2].xyz))
+            );
+            let radius = length(aabb_half_extents) * largest_scale;
+            let camera_distance = length(model_center.xyz - view.lod_view_world_position);
+            if (radius < view.least_size * camera_distance) {
+                return;
+            }
+        }
     }
 
     // Visibility range cull if necessary.
