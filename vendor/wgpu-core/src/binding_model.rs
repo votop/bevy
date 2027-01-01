@@ -1374,6 +1374,15 @@ impl BindGroup {
             texture.try_raw(guard)?;
         }
 
+        self.raw_of_valid(guard)
+    }
+
+    /// [`Self::try_raw`] for a bind group whose resources are known to be there: it only looks at
+    /// the bind group itself.
+    pub(crate) fn raw_of_valid<'a>(
+        &'a self,
+        guard: &'a SnatchGuard,
+    ) -> Result<&'a dyn hal::DynBindGroup, DestroyedResourceError> {
         self.raw
             .get(guard)
             .map(|raw| raw.as_ref())
