@@ -100,9 +100,11 @@ pub struct MaterialProperties {
 
 impl MaterialProperties {
     pub fn get_shader(&self, label: impl ShaderLabel) -> Option<Handle<Shader>> {
+        // Interning goes through a table that all threads share: once, and not for each shader.
+        let label = label.intern();
         self.shaders
             .iter()
-            .find(|(inner_label, _)| inner_label == &label.intern())
+            .find(|(inner_label, _)| *inner_label == label)
             .map(|(_, shader)| shader)
             .cloned()
     }
@@ -112,9 +114,10 @@ impl MaterialProperties {
     }
 
     pub fn get_draw_function(&self, label: impl DrawFunctionLabel) -> Option<DrawFunctionId> {
+        let label = label.intern();
         self.draw_functions
             .iter()
-            .find(|(inner_label, _)| inner_label == &label.intern())
+            .find(|(inner_label, _)| *inner_label == label)
             .map(|(_, shader)| shader)
             .cloned()
     }
