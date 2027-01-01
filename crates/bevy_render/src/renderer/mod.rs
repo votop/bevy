@@ -23,7 +23,11 @@ use bevy_ecs::{prelude::*, system::SystemState};
 use bevy_log::info_span;
 use bevy_log::{debug, info, warn};
 use bevy_render::camera::ExtractedCamera;
+#[cfg(not(target_family = "wasm"))]
+use bevy_tasks::ComputeTaskPool;
 use bevy_window::{DisplayHandleResource, RawHandleWrapperHolder};
+#[cfg(not(target_family = "wasm"))]
+use wgpu::PollType;
 use wgpu::{
     Adapter, AdapterInfo, Backends, DeviceType, ForceShaderModelToken, Instance, Queue,
     RequestAdapterOptions, Trace,
@@ -74,6 +78,22 @@ pub enum RenderGraphSystems {
     Submit,
     /// Runs after rendering and submit. Used for per-frame finalization.
     Finish,
+}
+
+/// Frees what the frames that the GPU has finished used, on another thread.
+///
+/// A submission does it too, for all that is finished by then: it drops the command buffers, the
+/// staging buffers and the last references to resources of those frames, and the render thread would
+/// wait for that at the end of each frame.
+#[cfg(not(target_family = "wasm"))]
+pub(crate) fn free_finished_frames(render_device: Res<RenderDevice>) {
+    let render_device = render_device.clone();
+    ComputeTaskPool::get()
+        .spawn(async move {
+            // An error here means that the device is lost, which the next submission reports.
+            let _ = render_device.poll(PollType::Poll);
+        })
+        .detach();
 }
 
 /// The main render system that drives the rendering process. This system runs the [`RenderGraph`]

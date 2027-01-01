@@ -455,6 +455,11 @@ impl Plugin for RenderPlugin {
             render_app.init_resource::<AppFunctionRegistry>();
 
             render_app.add_schedule(RenderGraph::base_schedule());
+            #[cfg(not(target_family = "wasm"))]
+            render_app.add_systems(
+                RenderGraph,
+                renderer::free_finished_frames.in_set(renderer::RenderGraphSystems::Begin),
+            );
 
             render_app.init_schedule(RenderStartup);
             render_app
