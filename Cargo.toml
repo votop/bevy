@@ -46,7 +46,13 @@ members = [
 exclude = [
   # Integration tests are not part of the workspace
   "tests-integration",
+  # Not ours: see its README
+  "vendor/wgpu-core",
 ]
+
+# A game takes it from here too, beside the crates of Bevy.
+[patch.crates-io]
+wgpu-core = { path = "vendor/wgpu-core" }
 
 [workspace.lints.clippy]
 doc_markdown = "warn"
