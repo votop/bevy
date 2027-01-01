@@ -3,8 +3,10 @@
 use crate::binding_model::{BindError, BindGroup, ImmediateUploadError};
 use crate::command::encoder::EncodingState;
 use crate::command::{
-    bind::Binder, memory_init::SurfacesInDiscardState, query::QueryResetMap, DebugGroupError,
-    QueryUseError,
+    bind::Binder,
+    memory_init::{CommandBufferTextureMemoryActions, SurfacesInDiscardState},
+    query::QueryResetMap,
+    DebugGroupError, QueryUseError,
 };
 use crate::device::{Device, DeviceError, MissingFeatures};
 use crate::resource::{
@@ -17,6 +19,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::str;
 use thiserror::Error;
+use wgpu_sync::atomic::Ordering;
 use wgt::DynamicOffset;
 
 #[derive(Clone, Debug, Error)]
@@ -224,6 +227,39 @@ where
     Ok(())
 }
 
+/// Asks the textures of a bind group whether they are initialized, and registers what is to be done
+/// for those that are not.
+///
+/// The bind group of a bindless material has a thousand textures, that are only read from: once they
+/// have all been found initialized, they are not asked again.
+fn initialize_textures(
+    bind_group: &BindGroup,
+    actions: &mut CommandBufferTextureMemoryActions,
+    to_clear_at_once: &mut SurfacesInDiscardState,
+) {
+    let (attachments, others) = bind_group
+        .texture_init_actions
+        .split_at(bind_group.init_actions_of_attachments);
+    for action in attachments {
+        to_clear_at_once.extend(actions.register_init_action(action, None));
+    }
+    if bind_group.others_are_initialized.load(Ordering::Acquire) {
+        return;
+    }
+    let mut are_initialized = true;
+    for action in others {
+        let status = action.texture.initialization_status.read();
+        are_initialized &= status.check_action(action).is_none();
+        drop(status);
+        to_clear_at_once.extend(actions.register_init_action(action, None));
+    }
+    if are_initialized {
+        bind_group
+            .others_are_initialized
+            .store(true, Ordering::Release);
+    }
+}
+
 /// Implementation of `flush_bindings` for both compute and render passes.
 ///
 /// See the compute pass version of `State::flush_bindings` for an explanation
@@ -246,14 +282,11 @@ pub(super) fn flush_bindings_helper(
                         .check_action(action)
                 }),
             );
-            for action in bind_group.texture_init_actions.iter() {
-                state.pending_discard_init_fixups.extend(
-                    state
-                        .base
-                        .texture_memory_actions
-                        .register_init_action(action, None),
-                );
-            }
+            initialize_textures(
+                bind_group,
+                state.base.texture_memory_actions,
+                &mut state.pending_discard_init_fixups,
+            );
 
             let used_resource = bind_group
                 .used
