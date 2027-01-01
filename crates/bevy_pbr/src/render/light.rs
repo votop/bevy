@@ -39,7 +39,7 @@ use bevy_platform::hash::FixedHasher;
 use bevy_render::batching::gpu_preprocessing::{
     BuildIndirectParametersMetadata, IndirectParametersBuffers,
 };
-use bevy_render::camera::{DirtySpecializations, PendingQueues};
+use bevy_render::camera::{DirtySpecializations, PendingQueues, ViewPendingQueues};
 use bevy_render::diagnostic::RecordDiagnostics;
 use bevy_render::erased_render_asset::ErasedRenderAssets;
 use bevy_render::mesh::allocator::MeshSlabs;
@@ -68,8 +68,9 @@ use bevy_render::{
     Extract,
 };
 use bevy_shape::{HalfSpace, ViewFrustum};
+use bevy_tasks::{ComputeTaskPool, TaskPool};
 use bevy_transform::{components::GlobalTransform, prelude::Transform};
-use bevy_utils::default;
+use bevy_utils::{default, Parallel};
 use core::{any::TypeId, hash::Hash, mem, ops::Range};
 use decal::clustered::RenderClusteredDecals;
 #[cfg(feature = "trace")]
@@ -2685,25 +2686,18 @@ pub fn queue_shadows(
     specialized_material_pipeline_cache: Res<SpecializedShadowMaterialPipelineCache>,
     mut pending_shadow_queues: ResMut<PendingShadowQueues>,
     dirty_specializations: Res<DirtySpecializations>,
-    mut mesh_instances_queued_this_iteration_scratch_space: Local<MainEntityHashSet>,
+    mesh_instances_queued_this_iteration_scratch_space: Local<Parallel<MainEntityHashSet>>,
 ) {
-    for (light_entity, extracted_view_light, view_light_render_layers) in &view_light_entities {
-        let Some(shadow_phase) =
-            shadow_render_phases.get_mut(&extracted_view_light.retained_view_entity)
-        else {
-            continue;
-        };
-
+    let queue_view = |light_entity: &LightEntity,
+                      extracted_view_light: &ExtractedView,
+                      view_light_render_layers: &RenderLayers,
+                      shadow_phase: &mut BinnedRenderPhase<Shadow>,
+                      view_pending_shadow_queues: &mut ViewPendingQueues| {
         let Some(view_specialized_material_pipeline_cache) =
             specialized_material_pipeline_cache.get(&extracted_view_light.retained_view_entity)
         else {
-            continue;
+            return;
         };
-
-        // Fetch the pending mesh material queues for this view.
-        let view_pending_shadow_queues = pending_shadow_queues
-            .get_mut(&extracted_view_light.retained_view_entity)
-            .expect("View pending shadow queues should have been created in `specialize_shadows`");
 
         let visible_entities = get_shadow_map_visible_entities(
             &shadow_map_visible_entities_query,
@@ -2712,7 +2706,7 @@ pub fn queue_shadows(
         );
 
         let Some(visible_entities) = visible_entities.get::<Mesh3d>() else {
-            continue;
+            return;
         };
 
         // First, remove meshes that need to be respecialized, and those that were removed, from the bins.
@@ -2727,7 +2721,7 @@ pub fn queue_shadows(
             extracted_view_light.retained_view_entity,
             visible_entities,
             &view_pending_shadow_queues.prev_frame,
-            &mut mesh_instances_queued_this_iteration_scratch_space,
+            &mut mesh_instances_queued_this_iteration_scratch_space.borrow_local_mut(),
         ) {
             let Some(&(pipeline_id, draw_function, is_depth_only_opaque)) =
                 view_specialized_material_pipeline_cache.get(main_entity)
@@ -2804,8 +2798,46 @@ pub fn queue_shadows(
                 ),
             );
         }
-    }
+    };
+
+    // The bins and the pending queue of a view are its own, so each view can be filled by another
+    // thread. A few changes are done with before one has woken up.
+    let changed_entities = dirty_specializations.changed_renderables.len()
+        + dirty_specializations.removed_renderables.len();
+    let is_long =
+        changed_entities >= CHANGES_WORTH_THREADS || !dirty_specializations.views.is_empty();
+    let mut shadow_phases: HashMap<_, _> = shadow_render_phases.iter_mut().collect();
+    let mut pending_queues: HashMap<_, _> = pending_shadow_queues.iter_mut().collect();
+    ComputeTaskPool::get_or_init(TaskPool::default).scope(|scope| {
+        for (light_entity, extracted_view_light, render_layers) in &view_light_entities {
+            let view = &extracted_view_light.retained_view_entity;
+            let Some(shadow_phase) = shadow_phases.remove(view) else {
+                continue;
+            };
+            let pending_queues = pending_queues.remove(view).expect(
+                "View pending shadow queues should have been created in `specialize_shadows`",
+            );
+            let queue_view = &queue_view;
+            let mut fill = move || {
+                queue_view(
+                    light_entity,
+                    extracted_view_light,
+                    render_layers,
+                    shadow_phase,
+                    pending_queues,
+                );
+            };
+            if is_long {
+                scope.spawn(async move { fill() });
+            } else {
+                fill();
+            }
+        }
+    });
 }
+
+/// How many entities change in a frame for the shadow maps to be filled by several threads.
+const CHANGES_WORTH_THREADS: usize = 64;
 
 pub struct Shadow {
     /// Determines which objects can be placed into a *batch set*.
