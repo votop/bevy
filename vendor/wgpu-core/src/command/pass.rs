@@ -9,9 +9,10 @@ use crate::command::{
 use crate::device::{Device, DeviceError, MissingFeatures};
 use crate::resource::{
     DestroyedResourceError, InvalidOrDestroyedResourceError, Labeled, ParentDevice, QuerySet,
+    Trackable,
 };
-use crate::track::{ResourceUsageCompatibilityError, UsageScope};
-use crate::{api_log, binding_model};
+use crate::track::{ResourceUsageCompatibilityError, TrackerIndex, UsageScope};
+use crate::{api_log, binding_model, FastHashSet};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::str;
