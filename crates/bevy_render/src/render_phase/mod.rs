@@ -2458,7 +2458,8 @@ mod tests {
 
         use crate::{
             render_phase::{
-                BinnedPhaseItem, InputUniformIndex, PhaseItem, PhaseItemBatchSetKey, RenderBinIndex,
+                BinnedPhaseItem, InputUniformIndex, InputUniforms, PhaseItem, PhaseItemBatchSetKey,
+                RenderBinIndex, RenderMultidrawableBin,
             },
             sync_world::{MainEntity, MainEntityHashMap, MainEntityHashSet},
         };
@@ -2700,7 +2701,7 @@ mod tests {
                     }
 
                     // Verify that the batch set invariants are upheld.
-                    verify(&batch_set, &expected);
+                    verify(&mut batch_set, &expected);
 
                     Ok(())
                 },
@@ -2710,7 +2711,7 @@ mod tests {
         // Verifies that the given `batch_set` matches the expected batch set
         // and ensures that the invariants of that batch set are upheld.
         fn verify(
-            batch_set: &RenderMultidrawableBatchSet<MockBinnedPhaseItem>,
+            batch_set: &mut RenderMultidrawableBatchSet<MockBinnedPhaseItem>,
             expected: &ExpectedMultidrawableBatchSet,
         ) {
             // Verify every entity is present.
@@ -2756,6 +2757,7 @@ mod tests {
                     let Some(GpuRenderBinnedMeshInstance {
                         bin_index,
                         input_uniform_index,
+                        ..
                     }) = entity_to_bin_index_and_input_uniform_index.get(expected_entity)
                     else {
                         panic!(
