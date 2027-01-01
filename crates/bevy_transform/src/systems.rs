@@ -504,57 +504,86 @@ mod parallel {
     /// [`mark_dirty_trees`](super::mark_dirty_trees).
     pub fn propagate_parent_transforms(
         mut queue: Local<WorkQueue>,
-        mut roots: Query<
-            (
-                Entity,
-                Ref<Transform>,
-                &mut GlobalTransform,
-                &Children,
-                Ref<TransformTreeChanged>,
-            ),
-            Without<ChildOf>,
-        >,
-        nodes: NodeQuery,
+        mut subtrees: Local<ChangedSubtrees>,
+        mut params: ParamSet<((MovedQuery, Query<&ChildOf>), (RootQuery, NodeQuery))>,
+        mut orphaned: RemovedComponents<ChildOf>,
         static_optimizations: Res<StaticTransformOptimizations>,
     ) {
-        // Process roots in parallel, seeding the work queue
-        roots.par_iter_mut().for_each_init(
-            || queue.local_queue.borrow_local_mut(),
-            |outbox, (parent, transform, mut parent_transform, children, transform_tree)| {
-                if static_optimizations.is_enabled() && !transform_tree.is_changed() {
-                    // Early exit if the subtree is static and the optimization is enabled.
-                    return;
-                }
+        if static_optimizations.is_enabled() {
+            let (moved, parents) = params.p0();
+            subtrees.find(&moved, &parents, orphaned.read());
+        }
 
-                *parent_transform = GlobalTransform::from(*transform);
-
-                // SAFETY: the parent entities passed into this function are taken from iterating
-                // over the root entity query. Queries iterate over disjoint entities, preventing
-                // mutable aliasing, and making this call safe.
-                #[expect(unsafe_code, reason = "Mutating disjoint entities in parallel")]
-                unsafe {
-                    propagate_descendants_unchecked(
-                        parent,
-                        parent_transform,
-                        children,
-                        &nodes,
-                        outbox,
-                        &queue,
-                        &static_optimizations,
-                        // Need to revisit this single-max-depth by profiling more representative
-                        // scenes. It's possible that it is actually beneficial to go deep into the
-                        // hierarchy to build up a good task queue before starting the workers.
-                        // However, we avoid this for now to prevent cases where only a single
-                        // thread is going deep into the hierarchy while the others sit idle, which
-                        // is the problem that the tasks sharing workers already solve.
-                        1,
-                    );
+        let (mut roots, nodes) = params.p1();
+        if static_optimizations.is_enabled() {
+            let update = |subtrees: &[Entity]| {
+                let mut outbox = queue.local_queue.borrow_local_mut();
+                for &entity in subtrees {
+                    // SAFETY: the subtrees are apart, so nothing else accesses this one. None of
+                    // the ancestors of `entity` changed, so nothing writes to its parent.
+                    #[expect(unsafe_code, reason = "Mutating disjoint entities in parallel")]
+                    unsafe {
+                        update_subtree(
+                            entity,
+                            &roots,
+                            &nodes,
+                            &mut outbox,
+                            &queue,
+                            &static_optimizations,
+                        );
+                    }
                 }
-            },
-        );
+            };
+            let all = &subtrees.highest;
+            if all.len() <= WorkQueue::CHUNK_SIZE {
+                update(all);
+            } else {
+                let update = &update;
+                ComputeTaskPool::get_or_init(TaskPool::default).scope(|scope| {
+                    for some in all.chunks(WorkQueue::CHUNK_SIZE) {
+                        scope.spawn(async move { update(some) });
+                    }
+                });
+            }
+        } else {
+            // Process roots in parallel, seeding the work queue
+            roots.par_iter_mut().for_each_init(
+                || queue.local_queue.borrow_local_mut(),
+                |outbox, (parent, transform, mut parent_transform, children)| {
+                    parent_transform.set_if_neq(GlobalTransform::from(*transform));
+
+                    // SAFETY: the parent entities passed into this function are taken from iterating
+                    // over the root entity query. Queries iterate over disjoint entities, preventing
+                    // mutable aliasing, and making this call safe.
+                    #[expect(unsafe_code, reason = "Mutating disjoint entities in parallel")]
+                    unsafe {
+                        propagate_descendants_unchecked(
+                            parent,
+                            parent_transform,
+                            children,
+                            &nodes,
+                            outbox,
+                            &queue,
+                            &static_optimizations,
+                            // Need to revisit this single-max-depth by profiling more representative
+                            // scenes. It's possible that it is actually beneficial to go deep into the
+                            // hierarchy to build up a good task queue before starting the workers.
+                            // However, we avoid this for now to prevent cases where only a single
+                            // thread is going deep into the hierarchy while the others sit idle, which
+                            // is the problem that the tasks sharing workers already solve.
+                            1,
+                        );
+                    }
+                },
+            );
+        }
         // Send all tasks in thread local outboxes *after* roots are processed to reduce the total
         // number of channel sends by avoiding sending partial batches.
         queue.send_batches();
+
+        // Most frames change a few branches of a scene that stands still. One worker is done with
+        // those before the others have woken up, and they would spin until it is.
+        propagation_worker(&queue, &nodes, &static_optimizations, CHILDREN_ALONE);
 
         if let Ok(rx) = queue.receiver.try_lock() {
             if let Some(task) = rx.try_iter().next() {
@@ -573,25 +602,175 @@ mod parallel {
         task_pool.scope(|s| {
             (1..task_pool.thread_num()) // First worker is run locally instead of the task pool.
                 .for_each(|_| {
-                    s.spawn(async { propagation_worker(&queue, &nodes, &static_optimizations) });
+                    s.spawn(async {
+                        propagation_worker(&queue, &nodes, &static_optimizations, usize::MAX);
+                    });
                 });
-            propagation_worker(&queue, &nodes, &static_optimizations);
+            propagation_worker(&queue, &nodes, &static_optimizations, usize::MAX);
         });
+    }
+
+    /// How many children the first worker goes over before it calls the others.
+    const CHILDREN_ALONE: usize = 4096;
+
+    /// How many ancestors are looked at before a hierarchy is taken for a cycle.
+    const MOST_ANCESTORS: usize = 100_000;
+
+    /// Entities whose [`GlobalTransform`] may be wrong even though no ancestor of theirs moved.
+    type MovedQuery<'w, 's> =
+        Query<'w, 's, Entity, Or<(Changed<Transform>, Changed<ChildOf>, Added<GlobalTransform>)>>;
+
+    /// Roots of the hierarchy that have children.
+    type RootQuery<'w, 's> = Query<
+        'w,
+        's,
+        (
+            Entity,
+            Ref<'static, Transform>,
+            &'static mut GlobalTransform,
+            &'static Children,
+        ),
+        Without<ChildOf>,
+    >;
+
+    /// The subtrees in which something moved.
+    ///
+    /// The work of a frame starts from them and not from the roots of the hierarchy: a scene often
+    /// hangs under one root, and going down from it means to look at all its children for the few
+    /// that changed.
+    #[derive(Default)]
+    pub struct ChangedSubtrees {
+        /// The entity at the top of each. None is an ancestor of another.
+        highest: Vec<Entity>,
+        found: Parallel<Vec<Entity>>,
+        orphans: Vec<Entity>,
+    }
+
+    impl ChangedSubtrees {
+        fn find(
+            &mut self,
+            moved: &MovedQuery,
+            parents: &Query<&ChildOf>,
+            orphaned: impl Iterator<Item = Entity>,
+        ) {
+            let Self {
+                highest,
+                found,
+                orphans,
+            } = self;
+            orphans.clear();
+            orphans.extend(orphaned);
+            orphans.sort_unstable();
+            orphans.dedup();
+            let orphans = &*orphans;
+
+            let has_moved_ancestor = |entity: Entity| {
+                let mut entity = entity;
+                for _ in 0..MOST_ANCESTORS {
+                    let Ok(child_of) = parents.get(entity) else {
+                        return false;
+                    };
+                    entity = child_of.parent();
+                    if moved.contains(entity) || orphans.binary_search(&entity).is_ok() {
+                        return true;
+                    }
+                }
+                panic!("Malformed hierarchy: an entity is its own ancestor");
+            };
+
+            highest.clear();
+            moved.par_iter().for_each_init(
+                || found.borrow_local_mut(),
+                |found, entity| {
+                    if !has_moved_ancestor(entity) {
+                        found.push(entity);
+                    }
+                },
+            );
+            found.drain_into(highest);
+            let only_orphaned = orphans.iter().copied();
+            highest.extend(
+                only_orphaned
+                    .filter(|entity| !moved.contains(*entity) && !has_moved_ancestor(*entity)),
+            );
+        }
+    }
+
+    /// Updates the entity at the top of a subtree, and has the rest of it updated by the workers.
+    ///
+    /// # Safety
+    ///
+    /// Nothing else may access `entity` or its descendants, nor write to its parent.
+    #[expect(unsafe_code, reason = "Mutating disjoint entities in parallel")]
+    unsafe fn update_subtree(
+        entity: Entity,
+        roots: &RootQuery,
+        nodes: &NodeQuery,
+        outbox: &mut Vec<Entity>,
+        queue: &WorkQueue,
+        static_optimizations: &StaticTransformOptimizations,
+    ) {
+        // SAFETY: the caller guarantees that nothing else accesses `entity`.
+        if let Ok((_, transform, mut global_transform, children)) =
+            unsafe { roots.get_unchecked(entity) }
+        {
+            global_transform.set_if_neq(GlobalTransform::from(*transform));
+            // SAFETY: the caller guarantees that nothing else accesses the descendants of `entity`.
+            unsafe {
+                propagate_descendants_unchecked(
+                    entity,
+                    global_transform,
+                    children,
+                    nodes,
+                    outbox,
+                    queue,
+                    static_optimizations,
+                    1,
+                );
+            }
+            return;
+        }
+
+        // SAFETY: as above.
+        let Ok((_, (transform, mut global_transform, _), (children, child_of))) =
+            (unsafe { nodes.get_unchecked(entity) })
+        else {
+            // It has no transform, or neither a parent nor children.
+            return;
+        };
+        let parent = child_of.parent();
+        let parent_transform = nodes
+            .get(parent)
+            .map(|(_, (_, global_transform, _), _)| *global_transform)
+            .or_else(|_| {
+                let root = roots.get(parent);
+                root.map(|(_, _, global_transform, _)| *global_transform)
+            });
+        if let Ok(parent_transform) = parent_transform {
+            global_transform.set_if_neq(parent_transform.mul_transform(*transform));
+            if children.is_some() {
+                outbox.push(entity);
+            }
+        }
     }
 
     /// A parallel worker that will consume processed parent entities from the queue, and push
     /// children to the queue once it has propagated their [`GlobalTransform`].
+    ///
+    /// It stops when there is no more work, or once it has gone over `most_children` of them.
     #[inline]
     fn propagation_worker(
         queue: &WorkQueue,
         nodes: &NodeQuery,
         static_optimizations: &StaticTransformOptimizations,
+        most_children: usize,
     ) {
         #[cfg(feature = "trace")]
         let _span = tracing::info_span!("transform propagation worker").entered();
 
         let mut outbox = queue.local_queue.borrow_local_mut();
-        loop {
+        let mut visited_children = 0;
+        while visited_children < most_children {
             // Try to acquire a lock on the work queue in a tight loop. Profiling shows this is much
             // more efficient than relying on `.lock()`, which causes gaps to form between tasks.
             let Ok(rx) = queue.receiver.try_lock() else {
@@ -627,17 +806,20 @@ mod parallel {
             queue.busy_threads.fetch_add(1, Ordering::Relaxed);
             drop(rx); // Important: drop after atomic and before work starts.
 
-            for parent in tasks.drain(..) {
+            let mut tasks = tasks.into_iter();
+            for parent in tasks.by_ref() {
                 // SAFETY: each task pushed to the worker queue represents an unprocessed subtree of
                 // the hierarchy, guaranteeing unique access.
                 #[expect(unsafe_code, reason = "Mutating disjoint entities in parallel")]
                 unsafe {
                     let (_, (_, p_global_transform, _), (p_children, _)) =
                         nodes.get_unchecked(parent).unwrap();
+                    let p_children = p_children.unwrap(); // All entities in the queue should have children
+                    visited_children += p_children.len();
                     propagate_descendants_unchecked(
                         parent,
                         p_global_transform,
-                        p_children.unwrap(), // All entities in the queue should have children
+                        p_children,
                         nodes,
                         &mut outbox,
                         queue,
@@ -649,7 +831,11 @@ mod parallel {
                         10_000,
                     );
                 }
+                if visited_children >= most_children {
+                    break;
+                }
             }
+            outbox.extend(tasks);
             WorkQueue::send_batches_with(&queue.sender, &mut outbox);
             queue.busy_threads.fetch_add(-1, Ordering::Relaxed);
         }
@@ -1040,6 +1226,99 @@ mod test {
                 .iter()
                 .collect::<Vec<_>>(),
             vec![children[1]]
+        );
+    }
+
+    #[test]
+    fn a_change_in_a_branch_leaves_the_rest_unchanged() {
+        #[derive(Resource, Default)]
+        struct Moved(Vec<Entity>);
+
+        fn note_moved(changed: Query<Entity, Changed<GlobalTransform>>, mut moved: ResMut<Moved>) {
+            moved.0 = changed.iter().collect();
+            moved.0.sort();
+        }
+
+        let mut app = App::new();
+        ComputeTaskPool::get_or_init(TaskPool::default);
+        app.add_systems(
+            Update,
+            (
+                mark_dirty_trees,
+                propagate_parent_transforms,
+                sync_simple_transforms,
+                note_moved,
+            )
+                .chain(),
+        )
+        .init_resource::<StaticTransformOptimizations>()
+        .init_resource::<Moved>();
+
+        let world = app.world_mut();
+        let root = world.spawn(Transform::IDENTITY).id();
+        let [(branch, leaf), (other_branch, other_leaf)] = [0; 2].map(|_| {
+            let branch = world.spawn((Transform::IDENTITY, ChildOf(root))).id();
+            let leaf = world.spawn((Transform::IDENTITY, ChildOf(branch))).id();
+            (branch, leaf)
+        });
+        app.update();
+        app.update();
+        assert_eq!(app.world().resource::<Moved>().0, []);
+
+        let translate = |app: &mut App, entity: Entity| {
+            let mut transform = app.world_mut().get_mut::<Transform>(entity).unwrap();
+            transform.translation += Vec3::X;
+            app.update();
+        };
+        translate(&mut app, leaf);
+        assert_eq!(app.world().resource::<Moved>().0, [leaf]);
+
+        translate(&mut app, root);
+        let mut all = [root, branch, leaf, other_branch, other_leaf];
+        all.sort();
+        assert_eq!(app.world().resource::<Moved>().0, all);
+        let at = |entity| {
+            app.world()
+                .get::<GlobalTransform>(entity)
+                .unwrap()
+                .translation()
+        };
+        assert_eq!([leaf, other_leaf].map(at), [2.0 * Vec3::X, Vec3::X]);
+    }
+
+    /// More children than one worker goes over before it calls the others.
+    #[test]
+    fn did_propagate_to_a_wide_tree() {
+        let mut app = App::new();
+        ComputeTaskPool::get_or_init(TaskPool::default);
+        app.add_systems(
+            Update,
+            (mark_dirty_trees, propagate_parent_transforms).chain(),
+        )
+        .init_resource::<StaticTransformOptimizations>();
+
+        let world = app.world_mut();
+        let root = world.spawn(Transform::from_translation(Vec3::X)).id();
+        for _ in 0..1000 {
+            world
+                .spawn((Transform::from_translation(Vec3::Y), ChildOf(root)))
+                .with_children(|branch| {
+                    for _ in 0..20 {
+                        branch.spawn(Transform::from_translation(Vec3::Z));
+                    }
+                });
+        }
+        app.update();
+
+        let mut leaves = app
+            .world_mut()
+            .query_filtered::<&GlobalTransform, Without<Children>>();
+        let leaves = leaves.iter(app.world());
+        assert_eq!(
+            leaves
+                .filter(|leaf| leaf.translation() == Vec3::ONE)
+                .count(),
+            20_000
         );
     }
 
