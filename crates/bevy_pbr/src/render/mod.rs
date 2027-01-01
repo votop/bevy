@@ -1,7 +1,6 @@
 mod fog;
 mod gpu_preprocess;
 mod light;
-mod merged_unpacking;
 pub(crate) mod mesh;
 mod mesh_bindings;
 mod mesh_view_bindings;
@@ -11,7 +10,6 @@ pub(crate) mod skin;
 pub use fog::*;
 pub use gpu_preprocess::*;
 pub use light::*;
-pub use merged_unpacking::MergedUnpacking;
 pub use mesh::*;
 pub use mesh_bindings::MeshLayouts;
 pub use mesh_view_bindings::*;
