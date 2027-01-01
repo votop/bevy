@@ -969,6 +969,7 @@ impl CommandEncoder {
                         label: label.to_string(),
                     },
                     trackers: Tracker::new(
+                        &device.tracker_pool,
                         device.ordered_buffer_usages,
                         device.ordered_texture_usages,
                     ),

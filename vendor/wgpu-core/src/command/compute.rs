@@ -709,6 +709,7 @@ pub(super) fn encode_compute_pass(
         immediate_slots_set: Default::default(),
 
         intermediate_trackers: Tracker::new(
+            &device.tracker_pool,
             device.ordered_buffer_usages,
             device.ordered_texture_usages,
         ),

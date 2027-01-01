@@ -39,6 +39,17 @@ impl<T: Clone> ResourceMetadata<T> {
         self.owned.fill(false);
     }
 
+    /// Lets go of every member, and keeps the tables as large as they are.
+    ///
+    /// Only what is occupied is touched, so this costs far less than making new tables when there
+    /// are thousands of resources and few members.
+    pub(super) fn clear_members(&mut self) {
+        for index in iterate_bitvec_indices(&self.owned) {
+            self.resources[index] = None;
+        }
+        self.owned.fill(false);
+    }
+
     /// Ensures a given index is in bounds for all arrays and does
     /// sanity checks of the presence of a refcount.
     ///
@@ -205,4 +216,32 @@ fn iterate_bitvec_indices(ownership: &BitVec<usize>) -> impl Iterator<Item = usi
                 active
             })
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::sync::Arc;
+
+    use super::*;
+
+    #[test]
+    fn cleared_members_are_let_go_and_the_tables_stay() {
+        let mut metadata = ResourceMetadata::new();
+        metadata.set_size(200);
+        let resource = Arc::new(());
+        for index in [0, 63, 64, 199] {
+            // SAFETY: the indices are under the size given above.
+            unsafe { metadata.insert(index, resource.clone()) };
+        }
+        assert_eq!(Arc::strong_count(&resource), 5);
+
+        metadata.clear_members();
+        assert!(metadata.is_empty());
+        assert_eq!(Arc::strong_count(&resource), 1);
+        assert_eq!(metadata.resources.len(), 200);
+
+        // What is used again holds only what came since.
+        unsafe { metadata.insert(64, resource.clone()) };
+        assert_eq!(metadata.owned_indices().collect::<Vec<_>>(), [64]);
+    }
 }

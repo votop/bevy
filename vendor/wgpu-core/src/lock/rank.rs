@@ -115,6 +115,7 @@ define_lock_ranks! {
         DEVICE_USAGE_SCOPES,
         HUB_OTHER,
         SHARED_TRACKER_INDEX_ALLOCATOR_INNER,
+        DEVICE_TRACKER_POOL,
     }
     rank DEVICE_SNATCHABLE_LOCK "Device::snatchable_lock" followed by {
         BUFFER_MAP_STATE,
@@ -136,6 +137,7 @@ define_lock_ranks! {
         QUERY_SET_INITIALIZED_SLOTS,
         // Uncomment this to see an interesting cycle.
         // COMMAND_BUFFER_DATA,
+        DEVICE_TRACKER_POOL,
     }
     rank DEVICE_COMMAND_INDICES "Device::command_indices" followed by {
         BUFFER_POOL,
@@ -152,6 +154,7 @@ define_lock_ranks! {
         BUFFER_INITIALIZATION_STATUS,
         TEXTURE_INITIALIZATION_STATUS,
         SHARED_TRACKER_INDEX_ALLOCATOR_INNER,
+        DEVICE_TRACKER_POOL,
     }
     rank TEXTURE_INITIALIZATION_STATUS "Texture::initialization_status" followed by {
         DEVICE_TRACKERS,
@@ -167,6 +170,7 @@ define_lock_ranks! {
         DEVICE_DEFERRED_DESTROY,
         DEVICE_TRACE,
         SHARED_TRACKER_INDEX_ALLOCATOR_INNER,
+        DEVICE_TRACKER_POOL,
     }
     rank BUFFER_MAP_STATE "Buffer::map_state" followed by {
         DEVICE_TRACE,
@@ -202,6 +206,7 @@ define_lock_ranks! {
     rank BUFFER_POOL "BufferPool::buffers" followed by { }
     rank DEVICE_DEFERRED_DESTROY "Device::deferred_destroy" followed by { }
     rank DEVICE_TRACE "Device::trace" followed by { }
+    rank DEVICE_TRACKER_POOL "Device::tracker_pool" followed by { }
     rank DEVICE_USAGE_SCOPES "Device::usage_scopes" followed by { }
     rank HUB_EXTERNAL_TEXTURES "Hub::external_textures" followed by { }
     rank SHARED_TRACKER_INDEX_ALLOCATOR_INNER "SharedTrackerIndexAllocator::inner" followed by { }
