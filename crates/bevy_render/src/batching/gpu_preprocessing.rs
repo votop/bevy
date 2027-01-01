@@ -1,6 +1,6 @@
 //! Batching functionality when GPU preprocessing is in use.
 
-use alloc::sync::Arc;
+use alloc::{collections::BTreeMap, sync::Arc};
 use core::{
     any::TypeId,
     marker::PhantomData,
@@ -324,6 +324,9 @@ where
     /// When adding data, we preferentially overwrite these slots first before
     /// growing the buffer itself.
     free_uniform_indices: Vec<u32>,
+
+    /// Runs of slots that are free within the buffer: where each begins, and how long it is.
+    free_runs: BTreeMap<u32, u32>,
 }
 
 impl<BDI> InstanceInputUniformBuffer<BDI>
@@ -338,6 +341,7 @@ where
                 Arc::from("instance input uniform buffer"),
             ),
             free_uniform_indices: vec![],
+            free_runs: BTreeMap::new(),
         }
     }
 
@@ -345,6 +349,47 @@ where
     pub fn clear(&mut self) {
         self.buffer.clear();
         self.free_uniform_indices.clear();
+        self.free_runs.clear();
+    }
+
+    /// Adds data that has to stand one after the other, and returns the index of the first.
+    pub fn add_run(&mut self, elements: impl ExactSizeIterator<Item = BDI>) -> u32 {
+        let wanted = elements.len() as u32;
+        let free = self.free_runs.iter().find(|(_, length)| **length >= wanted);
+        let Some((&first, &length)) = free.filter(|_| wanted > 0) else {
+            let first = self.buffer.len();
+            for element in elements {
+                self.buffer.push(element);
+            }
+            return first;
+        };
+        self.free_runs.remove(&first);
+        if length > wanted {
+            self.free_runs.insert(first + wanted, length - wanted);
+        }
+        for (index, element) in (first..).zip(elements) {
+            self.buffer.set(index, element);
+        }
+        first
+    }
+
+    /// Gives back the slots that [`Self::add_run`] took, and joins them to the free ones beside them.
+    pub fn remove_run(&mut self, first: u32, length: u32) {
+        if length == 0 {
+            return;
+        }
+        let (mut first, mut length) = (first, length);
+        if let Some(after) = self.free_runs.remove(&(first + length)) {
+            length += after;
+        }
+        if let Some((&before, &its_length)) = self.free_runs.range(..first).next_back()
+            && before + its_length == first
+        {
+            self.free_runs.remove(&before);
+            first = before;
+            length += its_length;
+        }
+        self.free_runs.insert(first, length);
     }
 
     /// Returns the [`AtomicSparseBufferVec`] corresponding to this input
@@ -1056,11 +1101,13 @@ pub struct GpuBinUnpackingMetadata {
     /// The index of the first GPU indirect parameters command for this batch
     /// set.
     base_indirect_parameters_index: u32,
+    /// The number of copies that the `binned_mesh_instances` stand for.
+    copy_count: u32,
     /// The number of binned mesh instances in the `binned_mesh_instances`
     /// array.
     binned_mesh_instance_count: u32,
     /// Padding.
-    pad: [u32; 61],
+    pad: [u32; 60],
 }
 
 impl Default for GpuBinUnpackingMetadata {
@@ -1068,6 +1115,7 @@ impl Default for GpuBinUnpackingMetadata {
         GpuBinUnpackingMetadata {
             base_output_work_item_index: 0,
             base_indirect_parameters_index: 0,
+            copy_count: 0,
             binned_mesh_instance_count: 0,
             pad: [0; _],
         }
@@ -3054,6 +3102,7 @@ pub fn write_binned_instance_buffers<BPI, GFBD>(
                 .multidrawable_meshes
                 .get_index_mut(batch_set_index)
                 .expect("selected batch set index is valid until staging is written");
+            batch_set.gpu_buffers.number_copies();
 
             let (instances, bin_metadata, bin_indices) =
                 scene_unpacking_inputs(&batch_set.gpu_buffers);
@@ -3097,6 +3146,7 @@ pub fn write_binned_instance_buffers<BPI, GFBD>(
                         .base_output_work_item_index,
                     base_indirect_parameters_index: scene_unpacking_metadata
                         .base_indirect_parameters_index,
+                    copy_count: batch_set.instance_count,
                     binned_mesh_instance_count,
                     pad: [0; _],
                 });
@@ -3137,7 +3187,7 @@ pub fn write_binned_instance_buffers<BPI, GFBD>(
                 uniform_allocation_metadata_index: UniformAllocationMetadataIndex(
                     gpu_uniform_allocation_metadata_index,
                 ),
-                mesh_instance_count: binned_mesh_instance_count,
+                mesh_instance_count: batch_set.instance_count,
                 bin_count,
             };
 
@@ -3423,5 +3473,20 @@ mod tests {
 
         instance_buffer.add(TestData(5));
         assert_eq!(instance_buffer.buffer().len(), 1);
+    }
+
+    #[test]
+    fn a_run_takes_the_place_of_those_given_back() {
+        let mut buffer = InstanceInputUniformBuffer::<TestData>::new();
+        let run = |length: u32| (0..length).map(TestData);
+        let [first, second, third] = [3, 4, 5].map(|length| buffer.add_run(run(length)));
+        assert_eq!([first, second, third], [0, 3, 7]);
+
+        buffer.remove_run(first, 3);
+        assert_eq!(buffer.add_run(run(4)), 12, "too long for the hole");
+        buffer.remove_run(second, 4);
+        assert_eq!(buffer.add_run(run(6)), 0, "two holes side by side are one");
+        assert_eq!(buffer.add_run(run(1)), 6, "what was left of them");
+        assert_eq!(buffer.len(), 16);
     }
 }

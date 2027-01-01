@@ -244,6 +244,9 @@ pub struct RenderMultidrawableBatchSetGpuBuffers {
     /// A temporary buffer used to store intermediate sums during the uniform
     /// allocation phase.
     pub fan_buffer: UninitBufferVec<u32>,
+
+    /// Whether each instance says where its copies begin among those of the batch set.
+    are_copies_numbered: bool,
 }
 
 impl RenderMultidrawableBatchSetGpuBuffers {
@@ -257,6 +260,20 @@ impl RenderMultidrawableBatchSetGpuBuffers {
             bin_metadata_buffer: Vec::new(),
             bin_index_to_bin_metadata_index_buffer: Vec::new(),
             fan_buffer,
+            are_copies_numbered: true,
+        }
+    }
+
+    /// Tells each instance where its copies begin among those of the batch set. The card looks there for the instance
+    /// that a copy belongs to.
+    pub(crate) fn number_copies(&mut self) {
+        if core::mem::replace(&mut self.are_copies_numbered, true) {
+            return;
+        }
+        let mut first_copy = 0;
+        for instance in &mut self.render_binned_mesh_instance_buffer {
+            instance.first_copy = first_copy;
+            first_copy += instance.copy_count;
         }
     }
 
@@ -266,14 +283,18 @@ impl RenderMultidrawableBatchSetGpuBuffers {
         &mut self,
         bin: &mut RenderMultidrawableBin,
         main_entity: MainEntity,
-        input_uniform_index: InputUniformIndex,
+        input_uniforms: InputUniforms,
         bin_index: RenderBinIndex,
     ) -> RenderBinnedMeshInstanceIndex {
         // Create a `GpuRenderBinnedMeshInstance`.
         let gpu_render_bin_entry = GpuRenderBinnedMeshInstance {
-            input_uniform_index: input_uniform_index.0,
+            input_uniform_index: input_uniforms.first.0,
             bin_index: bin_index.0,
+            copy_count: input_uniforms.count,
+            // Told by `number_copies`, once all of them are in.
+            first_copy: 0,
         };
+        self.are_copies_numbered = false;
 
         // Allocate a spot for this entity in the `render_mesh_instance_buffer`.
         let render_binned_mesh_instance_buffer_index =
@@ -303,11 +324,12 @@ impl RenderMultidrawableBatchSetGpuBuffers {
         // that error case *does* happen due to a bug, then at least don't
         // corrupt the bins.
         if maybe_previous_binned_mesh_instance_buffer_index.is_none() {
-            self.bin_metadata_buffer[bin_metadata_index as usize].instance_count += 1;
+            self.bin_metadata_buffer[bin_metadata_index as usize].instance_count +=
+                input_uniforms.count;
         }
-        debug_assert_eq!(
-            self.bin_metadata_buffer[bin_metadata_index as usize].instance_count as usize,
-            bin.entity_to_binned_mesh_instance_index.len()
+        debug_assert!(
+            self.bin_metadata_buffer[bin_metadata_index as usize].instance_count as usize
+                >= bin.entity_to_binned_mesh_instance_index.len()
         );
 
         render_binned_mesh_instance_buffer_index
@@ -338,11 +360,14 @@ impl RenderMultidrawableBatchSetGpuBuffers {
             .expect("Entity not in bin");
 
         let bin_metadata_index = self.bin_index_to_bin_metadata_index_buffer[bin_index.0 as usize];
-        self.bin_metadata_buffer[bin_metadata_index as usize].instance_count -= 1;
-        debug_assert_eq!(
-            self.bin_metadata_buffer[bin_metadata_index as usize].instance_count as usize,
-            bin.entity_to_binned_mesh_instance_index.len()
+        let removed_copies =
+            self.render_binned_mesh_instance_buffer[removed_instance_index.0 as usize].copy_count;
+        self.bin_metadata_buffer[bin_metadata_index as usize].instance_count -= removed_copies;
+        debug_assert!(
+            self.bin_metadata_buffer[bin_metadata_index as usize].instance_count as usize
+                >= bin.entity_to_binned_mesh_instance_index.len()
         );
+        self.are_copies_numbered = false;
 
         // Remove the entity from the `render_binned_mesh_instance_buffer` list.
         // Because binned mesh instance indices must be contiguous, this
@@ -355,6 +380,7 @@ impl RenderMultidrawableBatchSetGpuBuffers {
         // whatever bookkeeping is necessary.
         RenderMultidrawableBatchSetGpuInstanceRemovalResult {
             removed_instance_index,
+            removed_copies,
             displaced_instance: self
                 .render_binned_mesh_instance_buffer
                 .get(removed_instance_index.0 as usize)
@@ -390,6 +416,8 @@ pub(crate) struct RenderBinIndex(pub(crate) u32);
 struct RenderMultidrawableBatchSetGpuInstanceRemovalResult {
     /// The index of the instance that was removed from the buffer.
     removed_instance_index: RenderBinnedMeshInstanceIndex,
+    /// How many copies it stood for.
+    removed_copies: u32,
     /// The former index of the instance that was displaced to fill the gap, as
     /// well as the corresponding [`GpuRenderBinnedMeshInstance`].
     displaced_instance: Option<(RenderBinnedMeshInstanceIndex, GpuRenderBinnedMeshInstance)>,
@@ -540,7 +568,7 @@ where
         &mut self,
         bin_key: BPI::BinKey,
         main_entity: MainEntity,
-        input_uniform_index: InputUniformIndex,
+        input_uniforms: InputUniforms,
     ) {
         let bin_index;
         match self.bin_key_to_bin_index.entry(bin_key) {
@@ -579,9 +607,9 @@ where
         let bin = self.bins[bin_index.0 as usize].as_mut().unwrap();
         let binned_mesh_instance_index =
             self.gpu_buffers
-                .insert(bin, main_entity, input_uniform_index, bin_index);
+                .insert(bin, main_entity, input_uniforms, bin_index);
 
-        self.instance_count += 1;
+        self.instance_count += input_uniforms.count;
         debug_assert_eq!(
             binned_mesh_instance_index.0 as usize,
             self.binned_mesh_instance_index_to_entity.len()
@@ -643,7 +671,7 @@ where
             }
         }
 
-        self.instance_count -= 1;
+        self.instance_count -= instance_removal_result.removed_copies;
 
         self.remove_bin_if_empty(bin_key, bin_index);
     }
@@ -770,6 +798,12 @@ pub struct GpuRenderBinnedMeshInstance {
     ///
     /// This should be a [`RenderBinIndex`], but `encase` doesn't support that
     bin_index: u32,
+
+    /// How many copies the entity stands for. The uniforms of the others follow that of the first.
+    copy_count: u32,
+
+    /// How many copies the instances before this one stand for.
+    first_copy: u32,
 }
 
 /// Information that we keep about an entity currently within a bin.
@@ -1035,6 +1069,22 @@ where
 #[repr(transparent)]
 pub struct InputUniformIndex(pub u32);
 
+/// The uniforms of all the copies that an entity stands for: one for most entities, and one after the other for an
+/// entity that has a list of places.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct InputUniforms {
+    /// That of the first copy.
+    pub first: InputUniformIndex,
+    /// How many copies there are, at least one.
+    pub count: u32,
+}
+
+impl From<InputUniformIndex> for InputUniforms {
+    fn from(first: InputUniformIndex) -> Self {
+        Self { first, count: 1 }
+    }
+}
+
 impl<BPI> BinnedRenderPhase<BPI>
 where
     BPI: BinnedPhaseItem,
@@ -1049,9 +1099,12 @@ where
         batch_set_key: BPI::BatchSetKey,
         bin_key: BPI::BinKey,
         (entity, main_entity): (Entity, MainEntity),
-        input_uniform_index: InputUniformIndex,
+        input_uniforms: impl Into<InputUniforms>,
         mut phase_type: BinnedRenderPhaseType,
     ) {
+        let input_uniforms = input_uniforms.into();
+        // Only the multidrawn meshes are unpacked on the card: drawn another way, an entity is its first copy.
+        let input_uniform_index = input_uniforms.first;
         // If the user has overridden indirect drawing for this view, we need to
         // force the phase type to be batchable instead.
         if self.gpu_preprocessing_mode == GpuPreprocessingMode::PreprocessingOnly
@@ -1066,11 +1119,11 @@ where
                     indexmap::map::Entry::Occupied(mut entry) => {
                         entry
                             .get_mut()
-                            .insert(bin_key.clone(), main_entity, input_uniform_index);
+                            .insert(bin_key.clone(), main_entity, input_uniforms);
                     }
                     indexmap::map::Entry::Vacant(entry) => {
                         let mut new_batch_set = RenderMultidrawableBatchSet::new();
-                        new_batch_set.insert(bin_key.clone(), main_entity, input_uniform_index);
+                        new_batch_set.insert(bin_key.clone(), main_entity, input_uniforms);
                         entry.insert(new_batch_set);
                     }
                 }
@@ -2530,6 +2583,8 @@ mod tests {
                     GpuRenderBinnedMeshInstance {
                         bin_index: bin_index.0,
                         input_uniform_index: input_uniform_index.0,
+                        copy_count: copies_at(input_uniform_index.0),
+                        first_copy: 0,
                     },
                 );
                 self.bin_index_to_entities[bin_index.0 as usize].insert(entity);
@@ -2610,7 +2665,10 @@ mod tests {
                                 batch_set.insert(
                                     MockBinnedPhaseItemBinKey(bin_index),
                                     entity,
-                                    input_uniform_index,
+                                    InputUniforms {
+                                        first: input_uniform_index,
+                                        count: copies_at(input_uniform_index.0),
+                                    },
                                 );
                             }
 
@@ -2669,6 +2727,7 @@ mod tests {
             verify_bin_metadata(batch_set);
 
             verify_instance_count(batch_set);
+            verify_copies_are_numbered(batch_set);
         }
 
         /// Verifies that every entity is present in the multidrawable batch
@@ -2844,11 +2903,12 @@ mod tests {
                 // Verify that the instance count for that bin matches up.
                 assert_eq!(
                     gpu_metadata.instance_count,
-                    batch_set.bins[render_bin_index.0 as usize]
-                        .as_ref()
-                        .unwrap()
-                        .entity_to_binned_mesh_instance_index
-                        .len() as u32
+                    copies_in(
+                        batch_set,
+                        batch_set.bins[render_bin_index.0 as usize]
+                            .as_ref()
+                            .unwrap()
+                    )
                 );
             }
         }
@@ -2862,9 +2922,41 @@ mod tests {
                 .iter()
                 .filter_map(|maybe_bin| maybe_bin.as_ref())
             {
-                total_instance_count += bin.entity_to_binned_mesh_instance_index.len() as u32;
+                total_instance_count += copies_in(batch_set, bin);
             }
             assert_eq!(batch_set.instance_count, total_instance_count);
+        }
+
+        /// Most entities stand for one copy, and some for a few.
+        fn copies_at(input_uniform_index: u32) -> u32 {
+            1 + (input_uniform_index % 7).saturating_sub(3)
+        }
+
+        fn copies_in(
+            batch_set: &RenderMultidrawableBatchSet<MockBinnedPhaseItem>,
+            bin: &RenderMultidrawableBin,
+        ) -> u32 {
+            bin.entity_to_binned_mesh_instance_index
+                .values()
+                .map(|index| {
+                    batch_set.gpu_buffers.render_binned_mesh_instance_buffer[index.0 as usize]
+                        .copy_count
+                })
+                .sum()
+        }
+
+        /// Ensures that the copies of the instances follow one another without a hole.
+        fn verify_copies_are_numbered(
+            batch_set: &mut RenderMultidrawableBatchSet<MockBinnedPhaseItem>,
+        ) {
+            batch_set.gpu_buffers.number_copies();
+            let mut next = 0;
+            for instance in &batch_set.gpu_buffers.render_binned_mesh_instance_buffer {
+                assert_eq!(instance.first_copy, next);
+                assert_eq!(instance.copy_count, copies_at(instance.input_uniform_index));
+                next += instance.copy_count;
+            }
+            assert_eq!(batch_set.instance_count, next);
         }
     }
 }

@@ -1,10 +1,12 @@
 use crate::mesh::Mesh;
+use alloc::sync::Arc;
 use bevy_asset::{AsAssetId, AssetEvent, AssetId, Handle};
 use bevy_derive::{Deref, DerefMut};
 use bevy_ecs::{
     change_detection::DetectChangesMut, component::Component, message::MessageReader,
     reflect::ReflectComponent, system::Query, template::FromTemplate,
 };
+use bevy_math::Affine3A;
 use bevy_platform::{collections::HashSet, hash::FixedHasher};
 use bevy_reflect::{std_traits::ReflectDefault, Reflect};
 use bevy_transform::components::Transform;
@@ -305,3 +307,19 @@ impl MeshTag {
         true
     }
 }
+
+/// Draws the [`Mesh3d`] of an entity at many places, with one material.
+///
+/// Each place is told from the entity, whose own place draws nothing unless it is in the list. A forest or a wall of stones
+/// is then one entity for each mesh: the places go to the graphics card when the list is given, stay there, and are
+/// culled there one by one, for the camera and for each shadow map, as if each were an entity.
+///
+/// A list with as many places as the one before it sends only those that differ, so one thing among thousands may move at
+/// every frame. A place of no size ([`Affine3A::ZERO`]) draws nothing, and keeps its number in the list. A longer or a
+/// shorter list is sent whole.
+///
+/// Only the meshes that are drawn with multidraw have copies: with transparency, or on a device that cannot cull on the card,
+/// the first place alone is drawn. It needs `NoCpuCulling`, which it brings where meshes are rendered.
+#[derive(Component, Clone, Debug, Deref)]
+#[require(Mesh3d)]
+pub struct MeshPlaces(pub Arc<[Affine3A]>);

@@ -31,10 +31,10 @@ use bevy_light::{
     EnvironmentMapLight, IrradianceVolume, NotShadowCaster, NotShadowReceiver,
     ShadowFilteringMethod, TransmittedShadowReceiver,
 };
-use bevy_math::{Affine3, Affine3Ext, Rect, UVec2, Vec3, Vec4};
+use bevy_math::{Affine3, Affine3A, Affine3Ext, Rect, UVec2, Vec3, Vec4};
 use bevy_mesh::{
     skinning::SkinnedMesh, BaseMeshPipelineKey, Mesh, Mesh3d, MeshAttributeCompressionFlags,
-    MeshTag, MeshVertexBufferLayoutRef, VertexAttributeDescriptor,
+    MeshPlaces, MeshTag, MeshVertexBufferLayoutRef, VertexAttributeDescriptor,
 };
 use bevy_platform::collections::HashSet;
 use bevy_platform::collections::{hash_map::Entry, HashMap};
@@ -63,7 +63,7 @@ use bevy_render::{
     mesh::{allocator::MeshAllocator, RenderMesh, RenderMeshBufferInfo},
     render_asset::RenderAssets,
     render_phase::{
-        sort_phase_system, BinnedRenderPhasePlugin, InputUniformIndex, PhaseItem,
+        sort_phase_system, BinnedRenderPhasePlugin, InputUniformIndex, InputUniforms, PhaseItem,
         PhaseItemExtraIndex, RenderCommand, RenderCommandResult, SortedRenderPhasePlugin,
         TrackedRenderPass,
     },
@@ -80,6 +80,7 @@ use bevy_utils::{default, Parallel, TypeIdHashMap};
 use core::any::TypeId;
 use core::iter;
 use core::mem::size_of;
+use core::ops::Range;
 use core::sync::atomic::{AtomicU64, Ordering};
 use indexmap::IndexSet;
 use static_assertions::const_assert_eq;
@@ -114,7 +115,7 @@ use bevy_render::view::{
 use bevy_render::RenderSystems::PrepareAssets;
 use bevy_tasks::ComputeTaskPool;
 
-use bytemuck::{Pod, Zeroable};
+use bytemuck::{bytes_of, Pod, Zeroable};
 use nonmax::{NonMaxU16, NonMaxU32};
 
 /// Provides support for rendering 3D meshes.
@@ -177,6 +178,9 @@ impl Plugin for MeshRenderPlugin {
         load_shader_library!(app, "occlusion_culling.wesl");
 
         embedded_asset!(app, "mesh.wesl");
+
+        // The box of such a mesh is that of one copy: the copies are culled where each of them stands.
+        app.register_required_components::<MeshPlaces, NoCpuCulling>();
 
         if app.get_sub_app(RenderApp).is_none() {
             return;
@@ -867,6 +871,19 @@ pub struct RenderMeshInstanceGpu {
     ///
     /// This contains a [`smallvec::SmallVec`], so it isn't thread-safe.
     pub render_layers: Option<RenderLayers>,
+    /// How many copies are drawn, for an entity that has [`MeshPlaces`]. Their uniforms follow one another.
+    copy_count: Option<u32>,
+}
+
+impl RenderMeshInstanceGpu {
+    /// Gives back the uniforms of every copy.
+    fn free(&self, current_input_buffer: &mut InstanceInputUniformBuffer<MeshInputUniform>) {
+        let first = self.gpu_specific.current_uniform_index();
+        match self.copy_count {
+            Some(count) => current_input_buffer.remove_run(first, count),
+            None => current_input_buffer.remove(first),
+        }
+    }
 }
 
 /// The thread-safe POD that's stored for each mesh, common to both the CPU and
@@ -1072,6 +1089,8 @@ pub struct RenderMeshInstanceGpuBuilder {
     pub render_layers: Option<RenderLayers>,
     /// Various flags.
     pub mesh_flags: MeshFlags,
+    /// The places of its copies, if it has many.
+    pub places: Option<MeshPlaces>,
 }
 
 /// The per-thread queues used during [`extract_meshes_for_gpu_building`].
@@ -1290,6 +1309,7 @@ impl RenderMeshInstancesCpu {
                 shared: &render_mesh_instance.shared,
                 render_layers: render_mesh_instance.render_layers.clone(),
                 current_uniform_index: InputUniformIndex::default(),
+                copy_count: 1,
             })
     }
 
@@ -1316,6 +1336,7 @@ impl RenderMeshInstancesGpu {
                 current_uniform_index: InputUniformIndex(
                     render_mesh_instance.gpu_specific.current_uniform_index(),
                 ),
+                copy_count: render_mesh_instance.copy_count.unwrap_or(1),
             })
     }
 
@@ -1561,6 +1582,8 @@ impl RenderMeshInstanceGpuBuilder {
             shared: self.shared,
             mesh_input_uniform,
             render_layers: self.render_layers,
+            world_from_local: self.world_from_local,
+            places: self.places,
         })
     }
 }
@@ -1573,9 +1596,91 @@ pub struct RenderMeshInstanceGpuPrepared {
     mesh_input_uniform: MeshInputUniform,
     /// The render layers that this mesh instance belongs to.
     render_layers: Option<RenderLayers>,
+    /// The current transform.
+    world_from_local: Affine3,
+    /// The places of its copies, if it has many.
+    places: Option<MeshPlaces>,
 }
 
 impl RenderMeshInstanceGpuPrepared {
+    /// Writes the uniforms of the copies of a mesh instance that has [`MeshPlaces`], and returns where the first is and how
+    /// many there are. An instance without any place keeps one, of no size.
+    ///
+    /// Where there are as many copies as before, only those that differ are sent: an editor moves one of a thousand.
+    fn update_copies(
+        &self,
+        places: &MeshPlaces,
+        entity: MainEntity,
+        render_mesh_instances: &mut MainEntityHashMap<RenderMeshInstanceGpu>,
+        current_input_buffer: &mut InstanceInputUniformBuffer<MeshInputUniform>,
+        previous_input_buffer: &PreviousInstanceInputUniformBuffer<PreviousMeshInputUniform>,
+    ) -> Range<u32> {
+        let none = [Affine3A::from_scale(Vec3::ZERO)];
+        let places = match places.is_empty() {
+            true => &none[..],
+            false => &places[..],
+        };
+        let count = places.len() as u32;
+        let world_from_local = Affine3A::from(self.world_from_local);
+        let uniforms = places
+            .iter()
+            .map(|place| self.uniform_of_a_copy(world_from_local * *place));
+
+        let before = render_mesh_instances.get(&entity);
+        let first = match before {
+            Some(before) if before.copy_count == Some(count) => {
+                let first = before.gpu_specific.current_uniform_index();
+                for (index, mut uniform) in (first..).zip(uniforms) {
+                    let before = current_input_buffer.get_unchecked(index);
+                    let unchanged = MeshInputUniform {
+                        timestamp: uniform.timestamp,
+                        previous_input_index: uniform.previous_input_index,
+                        ..before
+                    };
+                    if bytes_of(&unchanged) == bytes_of(&uniform) {
+                        continue;
+                    }
+                    uniform.previous_input_index =
+                        previous_input_buffer.push(PreviousMeshInputUniform {
+                            world_from_local: before.world_from_local,
+                        });
+                    current_input_buffer.set(index, uniform);
+                }
+                first
+            }
+            _ => {
+                if let Some(before) = before {
+                    before.free(current_input_buffer);
+                }
+                current_input_buffer.add_run(uniforms)
+            }
+        };
+
+        let instance = RenderMeshInstanceGpu {
+            shared: RenderMeshInstanceSharedFlatBlob::default(),
+            gpu_specific: RenderMeshInstanceGpuFlatBlob::default(),
+            render_layers: self.render_layers.clone(),
+            copy_count: Some(count),
+        };
+        self.shared.write_to_blob(&instance.shared);
+        instance.gpu_specific.set_current_uniform_index(first);
+        render_mesh_instances.insert(entity, instance);
+        first..first + count
+    }
+
+    fn uniform_of_a_copy(&self, world_from_copy: Affine3A) -> MeshInputUniform {
+        let mut flags = MeshFlags::from_bits_retain(self.mesh_input_uniform.flags);
+        flags.set(
+            MeshFlags::SIGN_DETERMINANT_MODEL_3X3,
+            world_from_copy.matrix3.determinant().is_sign_positive(),
+        );
+        MeshInputUniform {
+            world_from_local: Affine3::from(world_from_copy).to_transpose(),
+            flags: flags.bits(),
+            ..self.mesh_input_uniform
+        }
+    }
+
     /// Flushes this mesh instance to the [`RenderMeshInstanceGpu`] and
     /// [`MeshInputUniform`] tables, replacing the existing entry if applicable.
     fn update(
@@ -1584,7 +1689,23 @@ impl RenderMeshInstanceGpuPrepared {
         render_mesh_instances: &mut MainEntityHashMap<RenderMeshInstanceGpu>,
         current_input_buffer: &mut InstanceInputUniformBuffer<MeshInputUniform>,
         previous_input_buffer: &PreviousInstanceInputUniformBuffer<PreviousMeshInputUniform>,
-    ) -> u32 {
+    ) -> Range<u32> {
+        if let Some(places) = &self.places {
+            return self.update_copies(
+                places,
+                entity,
+                render_mesh_instances,
+                current_input_buffer,
+                previous_input_buffer,
+            );
+        }
+        // It had many copies, and has one again.
+        if let Entry::Occupied(before) = render_mesh_instances.entry(entity)
+            && before.get().copy_count.is_some()
+        {
+            before.remove().free(current_input_buffer);
+        }
+
         // Did the last frame contain this entity as well?
         let current_uniform_index;
         match render_mesh_instances.entry(entity) {
@@ -1627,6 +1748,7 @@ impl RenderMeshInstanceGpuPrepared {
                     shared: RenderMeshInstanceSharedFlatBlob::default(),
                     gpu_specific: RenderMeshInstanceGpuFlatBlob::default(),
                     render_layers: self.render_layers.clone(),
+                    copy_count: None,
                 });
                 self.shared.write_to_blob(&new_instance.shared);
                 RenderMeshInstanceGpuFlat {
@@ -1636,7 +1758,7 @@ impl RenderMeshInstanceGpuPrepared {
             }
         }
 
-        current_uniform_index
+        current_uniform_index..current_uniform_index + 1
     }
 }
 
@@ -1646,15 +1768,11 @@ fn remove_mesh_input_uniform(
     entity: MainEntity,
     render_mesh_instances: &mut MainEntityHashMap<RenderMeshInstanceGpu>,
     current_input_buffer: &mut InstanceInputUniformBuffer<MeshInputUniform>,
-) -> Option<u32> {
+) {
     // Remove the uniform data.
-    let removed_render_mesh_instance = render_mesh_instances.remove(&entity)?;
-
-    let removed_uniform_index = removed_render_mesh_instance
-        .gpu_specific
-        .current_uniform_index();
-    current_input_buffer.remove(removed_uniform_index);
-    Some(removed_uniform_index)
+    if let Some(removed) = render_mesh_instances.remove(&entity) {
+        removed.free(current_input_buffer);
+    }
 }
 
 impl MeshCullingData {
@@ -1711,6 +1829,18 @@ pub struct RenderMeshQueueData<'a> {
     /// The index of the [`MeshInputUniform`] in the GPU buffer for this mesh
     /// instance.
     pub current_uniform_index: InputUniformIndex,
+    /// How many copies of the mesh are drawn: their uniforms follow that one.
+    pub copy_count: u32,
+}
+
+impl RenderMeshQueueData<'_> {
+    /// The uniforms of every copy, for a binned render phase.
+    pub fn input_uniforms(&self) -> InputUniforms {
+        InputUniforms {
+            first: self.current_uniform_index,
+            count: self.copy_count,
+        }
+    }
 }
 
 /// A [`SystemSet`] that encompasses both [`extract_meshes_for_cpu_building`]
@@ -1938,7 +2068,7 @@ type GpuMeshExtractionQuery = (
     Option<Read<Lightmap>>,
     Option<Read<Aabb>>,
     Read<Mesh3d>,
-    Option<Read<MeshTag>>,
+    (Option<Read<MeshTag>>, Option<Read<MeshPlaces>>),
     (
         Has<NoFrustumCulling>,
         Has<NotShadowReceiver>,
@@ -1973,7 +2103,7 @@ pub fn extract_meshes_for_gpu_building(
                 Changed<Lightmap>,
                 Changed<Aabb>,
                 Changed<Mesh3d>,
-                Changed<MeshTag>,
+                Or<(Changed<MeshTag>, Changed<MeshPlaces>)>,
                 Or<(
                     Changed<NoFrustumCulling>,
                     Changed<NotShadowReceiver>,
@@ -2155,7 +2285,7 @@ fn extract_mesh_for_gpu_building(
         lightmap,
         aabb,
         mesh,
-        tag,
+        (tag, places),
         (
             no_frustum_culling,
             not_shadow_receiver,
@@ -2234,6 +2364,7 @@ fn extract_mesh_for_gpu_building(
         mesh_flags,
         previous_input_index,
         render_layers: render_layers.cloned(),
+        places: places.cloned(),
     };
 
     // Push that data onto the queue.
@@ -2655,6 +2786,8 @@ pub fn collect_meshes_for_gpu_building(
                                 };
 
                                 if prepared.render_layers != render_mesh_instance.render_layers
+                                    || prepared.places.is_some()
+                                    || render_mesh_instance.copy_count.is_some()
                                     || prepared
                                         .shared
                                         .flags
@@ -2665,7 +2798,7 @@ pub fn collect_meshes_for_gpu_building(
                                             .contains(RenderMeshInstanceFlags::NO_CPU_CULLING)
                                 {
                                     // We must take the slow path because the
-                                    // instance either changed render layers or
+                                    // instance has many copies, or changed render layers or
                                     // CPU/GPU culling mode. Send the mesh
                                     // instance to the collection sink.
                                     let _ = prepared_tx.send((
@@ -2720,14 +2853,22 @@ pub fn collect_meshes_for_gpu_building(
 
     while let Ok(batch) = prepared_rx.recv() {
         let (entity, prepared, mesh_culling_builder) = batch;
-        let instance_data_index = prepared.update(
+        let uniforms = prepared.update(
             entity,
             &mut *render_mesh_instances,
             current_input_buffer,
             previous_input_buffer,
         );
         if let Some(mesh_culling_data) = mesh_culling_builder {
-            mesh_culling_data.update(&mut mesh_culling_data_buffer, instance_data_index);
+            for uniform in uniforms {
+                // Most copies keep the box they had.
+                let is_known = uniform < mesh_culling_data_buffer.len()
+                    && bytes_of(&mesh_culling_data_buffer.get(uniform))
+                        == bytes_of(&mesh_culling_data);
+                if !is_known {
+                    mesh_culling_data.update(&mut mesh_culling_data_buffer, uniform);
+                }
+            }
         }
         // If the instance is already visible, just update the layers.
         // Otherwise, mark it as newly-added.

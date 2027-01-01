@@ -1776,7 +1776,7 @@ fn queue_wireframes(
                 batch_set_key,
                 bin_key,
                 (*render_entity, *visible_entity),
-                mesh_instance.current_uniform_index,
+                mesh_instance.input_uniforms(),
                 BinnedRenderPhaseType::mesh(
                     mesh_instance.should_batch(),
                     &gpu_preprocessing_support,

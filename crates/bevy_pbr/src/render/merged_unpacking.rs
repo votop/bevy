@@ -30,7 +30,7 @@ use super::{MeshInputUniform, MeshUniform};
 
 /// Bins of a batch set that one workgroup sums.
 const MOST_BINS: u32 = 256;
-/// Instances that one workgroup unpacks.
+/// Copies that one workgroup unpacks.
 const INSTANCES_AT_ONCE: u32 = 64;
 /// Groups between two places a bind group may start at: 256 bytes.
 const GROUPS_ALIGNED: usize = 32;

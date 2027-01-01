@@ -2813,7 +2813,7 @@ pub fn queue_shadows(
                     asset_id: mesh_instance.mesh_asset_id().into(),
                 },
                 (*render_entity, *main_entity),
-                mesh_instance.current_uniform_index,
+                mesh_instance.input_uniforms(),
                 BinnedRenderPhaseType::mesh(
                     mesh_instance.should_batch(),
                     &gpu_preprocessing_support,

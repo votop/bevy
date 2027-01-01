@@ -28,7 +28,8 @@ use bevy_material::{
 };
 use bevy_math::{Affine3, Affine3Ext as _};
 use bevy_mesh::{
-    mark_3d_meshes_as_changed_if_their_assets_changed, Mesh3d, MeshVertexBufferLayoutRef,
+    mark_3d_meshes_as_changed_if_their_assets_changed, Mesh3d, MeshPlaces,
+    MeshVertexBufferLayoutRef,
 };
 use bevy_platform::collections::hash_map::Entry;
 use bevy_platform::collections::{HashMap, HashSet};
@@ -917,6 +918,8 @@ pub fn check_entities_needing_specialization<M>(
             Or<(
                 Changed<Mesh3d>,
                 AssetChanged<Mesh3d>,
+                // A bin knows where the copies are and how many.
+                Changed<MeshPlaces>,
                 Changed<MeshMaterial3d<M>>,
                 AssetChanged<MeshMaterial3d<M>>,
             )>,
@@ -1391,7 +1394,7 @@ pub fn queue_material_meshes(
                         batch_set_key,
                         bin_key,
                         (Entity::PLACEHOLDER, *visible_entity),
-                        mesh_instance.current_uniform_index,
+                        mesh_instance.input_uniforms(),
                         BinnedRenderPhaseType::mesh(
                             mesh_instance.should_batch(),
                             &gpu_preprocessing_support,
@@ -1427,7 +1430,7 @@ pub fn queue_material_meshes(
                         batch_set_key,
                         bin_key,
                         (Entity::PLACEHOLDER, *visible_entity),
-                        mesh_instance.current_uniform_index,
+                        mesh_instance.input_uniforms(),
                         BinnedRenderPhaseType::mesh(
                             mesh_instance.should_batch(),
                             &gpu_preprocessing_support,

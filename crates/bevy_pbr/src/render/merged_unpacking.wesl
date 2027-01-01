@@ -24,7 +24,7 @@ struct BatchSet {
 /// What a workgroup works for.
 struct Group {
     batch_set: u32,
-    /// The first bin or the first instance that it handles.
+    /// The first bin or the first copy that it handles.
     first: u32,
 };
 
@@ -102,13 +102,15 @@ fn allocate(
 @if(!ALLOCATE) struct BinUnpackingMetadata {
     base_output_work_item_index: u32,
     base_indirect_parameters_index: u32,
+    copy_count: u32,
     binned_mesh_instance_count: u32,
-    pad_a: u32,
     pad_b: array<vec4<u32>, 15>,
 };
 @if(!ALLOCATE) struct BinnedMeshInstance {
     input_uniform_index: u32,
     bin_index: u32,
+    copy_count: u32,
+    first_copy: u32,
 };
 
 @if(!ALLOCATE) @group(0) @binding(2) var<storage> metadata: array<BinUnpackingMetadata>;
@@ -116,7 +118,26 @@ fn allocate(
 @if(!ALLOCATE) @group(0) @binding(5) var<storage> binned_mesh_instances: array<BinnedMeshInstance>;
 @if(!ALLOCATE) @group(0) @binding(6) var<storage> bin_index_to_bin_metadata_index: array<u32>;
 
-/// Writes the work item of each instance of a batch set.
+/// The instance of a batch set that a copy belongs to, as in `unpack_bins.wesl`.
+@if(!ALLOCATE)
+fn instance_of(copy: u32, first_instance: u32, count: u32, copies: u32) -> u32 {
+    if (count == copies) {
+        return first_instance + copy;
+    }
+    var first = 0u;
+    var end = count;
+    while (end - first > 1u) {
+        let middle = (first + end) / 2u;
+        if (binned_mesh_instances[first_instance + middle].first_copy <= copy) {
+            first = middle;
+        } else {
+            end = middle;
+        }
+    }
+    return first_instance + first;
+}
+
+/// Writes the work item of each copy that the instances of a batch set stand for.
 @if(!ALLOCATE)
 @compute @workgroup_size(64)
 fn unpack(
@@ -125,15 +146,17 @@ fn unpack(
 ) {
     let group = groups[workgroup.x];
     let batch_set = batch_sets[group.batch_set];
-    let instance = group.first + local;
+    let copy = group.first + local;
     let told = &metadata[batch_set.unpacking];
-    if (instance >= (*told).binned_mesh_instance_count) {
+    if (copy >= (*told).copy_count) {
         return;
     }
-    let binned = binned_mesh_instances[batch_set.first_instance + instance];
+    let binned = binned_mesh_instances[instance_of(
+        copy, batch_set.first_instance, (*told).binned_mesh_instance_count, (*told).copy_count
+    )];
     let bin = bin_index_to_bin_metadata_index[batch_set.first_place + binned.bin_index];
-    let output = (*told).base_output_work_item_index + instance;
-    preprocess_work_items[output].input_index = binned.input_uniform_index;
+    let output = (*told).base_output_work_item_index + copy;
+    preprocess_work_items[output].input_index = binned.input_uniform_index + copy - binned.first_copy;
     preprocess_work_items[output].output_or_indirect_parameters_index =
         (*told).base_indirect_parameters_index + bin_indirect_parameters_offset(group.batch_set, bin);
 }

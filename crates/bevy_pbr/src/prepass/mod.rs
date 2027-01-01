@@ -1450,7 +1450,7 @@ pub fn queue_prepass_material_meshes(
                                 asset_id: mesh_instance.mesh_asset_id().into(),
                             },
                             (*render_entity, *visible_entity),
-                            mesh_instance.current_uniform_index,
+                            mesh_instance.input_uniforms(),
                             BinnedRenderPhaseType::mesh(
                                 mesh_instance.should_batch(),
                                 &gpu_preprocessing_support,
@@ -1477,7 +1477,7 @@ pub fn queue_prepass_material_meshes(
                                 asset_id: mesh_instance.mesh_asset_id().into(),
                             },
                             (*render_entity, *visible_entity),
-                            mesh_instance.current_uniform_index,
+                            mesh_instance.input_uniforms(),
                             BinnedRenderPhaseType::mesh(
                                 mesh_instance.should_batch(),
                                 &gpu_preprocessing_support,
@@ -1498,7 +1498,7 @@ pub fn queue_prepass_material_meshes(
                                 asset_id: mesh_instance.mesh_asset_id().into(),
                             },
                             (*render_entity, *visible_entity),
-                            mesh_instance.current_uniform_index,
+                            mesh_instance.input_uniforms(),
                             BinnedRenderPhaseType::mesh(
                                 mesh_instance.should_batch(),
                                 &gpu_preprocessing_support,
@@ -1516,7 +1516,7 @@ pub fn queue_prepass_material_meshes(
                                 asset_id: mesh_instance.mesh_asset_id().into(),
                             },
                             (*render_entity, *visible_entity),
-                            mesh_instance.current_uniform_index,
+                            mesh_instance.input_uniforms(),
                             BinnedRenderPhaseType::mesh(
                                 mesh_instance.should_batch(),
                                 &gpu_preprocessing_support,

@@ -5650,6 +5650,17 @@ category = "3D Rendering"
 wasm = false
 
 [[example]]
+name = "mesh_places"
+path = "examples/3d/mesh_places.rs"
+doc-scrape-examples = true
+
+[package.metadata.example.mesh_places]
+name = "Mesh Places"
+description = "Draws one mesh at many places with a single entity"
+category = "3D Rendering"
+wasm = false
+
+[[example]]
 name = "occlusion_culling"
 path = "examples/3d/occlusion_culling.rs"
 doc-scrape-examples = true
