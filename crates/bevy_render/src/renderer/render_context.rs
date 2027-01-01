@@ -17,7 +17,8 @@ use bevy_ecs::world::DeferredWorld;
 #[cfg(feature = "trace")]
 use bevy_log::info_span;
 #[cfg(not(target_arch = "wasm32"))]
-use bevy_tasks::ComputeTaskPool;
+use bevy_tasks::{ComputeTaskPool, Task};
+use bevy_utils::prelude::DebugName;
 use core::marker::PhantomData;
 use wgpu::CommandBuffer;
 
@@ -28,11 +29,39 @@ struct PendingCommandBuffersInner {
 
 enum PendingCommandBuffer {
     Buffer(CommandBuffer),
-    Encoder {
-        encoder: CommandEncoder,
-        #[cfg(feature = "trace")]
-        name: Cow<'static, str>,
-    },
+    /// An encoder that is being finished on another thread.
+    #[cfg(not(target_arch = "wasm32"))]
+    Finishing(Task<CommandBuffer>),
+    /// An encoder to finish before submission: on wasm it cannot leave its thread.
+    #[cfg(target_arch = "wasm32")]
+    Encoder(CommandEncoder),
+}
+
+impl PendingCommandBuffer {
+    /// Begins to finish an encoder in which all is recorded.
+    ///
+    /// The commands are encoded for the backend only then. It takes longer than recording them, and
+    /// the systems that record the rest of the frame go on meanwhile.
+    fn finishing(encoder: CommandEncoder, name: impl Into<Cow<'static, str>>) -> Self {
+        #[cfg(not(all(feature = "trace", not(target_arch = "wasm32"))))]
+        let _ = name;
+
+        #[cfg(target_arch = "wasm32")]
+        {
+            Self::Encoder(encoder)
+        }
+
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            #[cfg(feature = "trace")]
+            let name = name.into();
+            Self::Finishing(ComputeTaskPool::get().spawn(async move {
+                #[cfg(feature = "trace")]
+                let _span = info_span!("finish_command_buffer", system = name.as_ref()).entered();
+                encoder.finish()
+            }))
+        }
+    }
 }
 
 wgpu_wrapper!(struct WgpuPendingCommandBuffersInner(PendingCommandBuffersInner));
@@ -61,14 +90,9 @@ impl PendingCommandBuffers {
     }
 
     pub fn push_encoder(&mut self, encoder: CommandEncoder, name: impl Into<Cow<'static, str>>) {
-        #[cfg(not(feature = "trace"))]
-        let _ = name;
-
-        self.0.commands.push(PendingCommandBuffer::Encoder {
-            encoder,
-            #[cfg(feature = "trace")]
-            name: name.into(),
-        });
+        self.0
+            .commands
+            .push(PendingCommandBuffer::finishing(encoder, name));
     }
 
     pub fn finish(&mut self) -> impl Iterator<Item = CommandBuffer> {
@@ -107,12 +131,14 @@ fn finish_sequential(
 ) -> impl Iterator<Item = CommandBuffer> {
     commands.into_iter().map(|command| match command {
         PendingCommandBuffer::Buffer(command_buffer) => command_buffer,
-        PendingCommandBuffer::Encoder { encoder, .. } => encoder.finish(),
+        PendingCommandBuffer::Encoder(encoder) => encoder.finish(),
     })
 }
 
-/// Finishes pending command encoders in parallel on the [`ComputeTaskPool`],
-/// then reassembles the command buffers in their original order.
+/// Waits for the pending command encoders that are not finished yet, then reassembles the command
+/// buffers in their original order.
+///
+/// It waits in a scope of the [`ComputeTaskPool`], so this thread helps to finish them.
 #[cfg(not(target_arch = "wasm32"))]
 fn finish_parallel(
     commands: impl Iterator<Item = PendingCommandBuffer>,
@@ -124,17 +150,8 @@ fn finish_parallel(
                 PendingCommandBuffer::Buffer(command_buffer) => {
                     command_buffers.push((index, command_buffer));
                 }
-                PendingCommandBuffer::Encoder {
-                    encoder,
-                    #[cfg(feature = "trace")]
-                    name,
-                } => {
-                    scope.spawn(async move {
-                        #[cfg(feature = "trace")]
-                        let _span =
-                            info_span!("finish_command_buffer", system = name.as_ref()).entered();
-                        (index, encoder.finish())
-                    });
+                PendingCommandBuffer::Finishing(task) => {
+                    scope.spawn(async move { (index, task.await) });
                 }
             }
         }
@@ -155,23 +172,20 @@ struct RenderContextStateInner {
 }
 
 impl RenderContextStateInner {
-    fn flush_encoder(&mut self) {
+    fn flush_encoder(&mut self, system_name: DebugName) {
         if let Some(encoder) = self.command_encoder.take() {
-            self.commands.push(PendingCommandBuffer::Encoder {
-                encoder,
-                #[cfg(feature = "trace")]
-                name: "RenderContextState::flush_encoder".into(),
-            });
+            self.commands
+                .push(PendingCommandBuffer::finishing(encoder, system_name));
         }
     }
 }
 
 wgpu_wrapper!(struct WgpuRenderContextStateInner(RenderContextStateInner));
 
-/// A resource that holds the current render context state, including command encoder and command buffers.
-/// This is used internally by the [`RenderContext`] system parameter. Implements [`SystemBuffer`] to
-/// append command buffers and unfinished encoders in topological system order. Pending encoders are
-/// finished in parallel immediately before submission.
+/// A resource that holds the current render context state, including command encoder and command
+/// buffers. This is used internally by the [`RenderContext`] system parameter. Implements
+/// [`SystemBuffer`] to append command buffers in topological system order. An encoder is finished
+/// on another thread as soon as its system has run.
 pub struct RenderContextState(WgpuRenderContextStateInner);
 
 impl Default for RenderContextState {
@@ -183,8 +197,8 @@ impl Default for RenderContextState {
 }
 
 impl RenderContextState {
-    fn flush_encoder(&mut self) {
-        self.0.flush_encoder();
+    fn flush_encoder(&mut self, system_name: DebugName) {
+        self.0.flush_encoder(system_name);
     }
 
     fn command_encoder(&mut self, label: &str) -> &mut CommandEncoder {
@@ -202,21 +216,13 @@ impl RenderContextState {
 }
 
 impl SystemBuffer for RenderContextState {
-    fn queue(&mut self, _system_meta: &SystemMeta, mut world: DeferredWorld) {
+    fn queue(&mut self, system_meta: &SystemMeta, mut world: DeferredWorld) {
         #[cfg(feature = "trace")]
-        let _span =
-            info_span!("RenderContextState::apply", system = %_system_meta.name()).entered();
+        let _span = info_span!("RenderContextState::apply", system = %system_meta.name()).entered();
 
         let inner = &mut *self.0;
 
-        inner.flush_encoder();
-
-        #[cfg(feature = "trace")]
-        for command in &mut inner.commands {
-            if let PendingCommandBuffer::Encoder { name, .. } = command {
-                *name = _system_meta.name().clone().into();
-            }
-        }
+        inner.flush_encoder(system_meta.name().clone());
 
         if !inner.commands.is_empty() {
             let mut pending = world.resource_mut::<PendingCommandBuffers>();
@@ -236,6 +242,13 @@ pub struct RenderContext<'w, 's> {
     system_name: SystemName,
     render_device: Res<'w, RenderDevice>,
     diagnostics_recorder: Option<Res<'w, DiagnosticsRecorder>>,
+}
+
+impl Drop for RenderContext<'_, '_> {
+    /// The system has run: what it recorded can be finished while the next ones record.
+    fn drop(&mut self) {
+        self.state.flush_encoder(self.system_name.name());
+    }
 }
 
 impl<'w, 's> RenderContext<'w, 's> {
@@ -265,7 +278,7 @@ impl<'w, 's> RenderContext<'w, 's> {
     ///
     /// Encoders are finished in parallel, so a system that records a lot is worth splitting.
     pub fn split_encoder(&mut self) {
-        self.state.flush_encoder();
+        self.state.flush_encoder(self.system_name.name());
     }
 
     /// Begins a tracked render pass with the given descriptor.
@@ -288,7 +301,7 @@ impl<'w, 's> RenderContext<'w, 's> {
 
     /// Adds a finished command buffer to be submitted later.
     pub fn add_command_buffer(&mut self, command_buffer: CommandBuffer) {
-        self.state.flush_encoder();
+        self.state.flush_encoder(self.system_name.name());
         self.state
             .0
             .commands
