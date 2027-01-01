@@ -15,7 +15,7 @@ use bevy_mesh::Indices;
 use bevy_shape::{Aabb2d, BoundingVolume};
 use bevy_tasks::{ComputeTaskPool, TaskPool};
 use glam::Vec4;
-use wgpu::{BufferUsages, DownlevelFlags, COPY_BUFFER_ALIGNMENT};
+use wgpu::{BufferUsages, DownlevelFlags, QueueWriteBufferView, COPY_BUFFER_ALIGNMENT};
 
 #[cfg(feature = "morph")]
 use bevy_mesh::morph::MorphAttributes;
@@ -271,6 +271,36 @@ pub fn allocate_and_free_meshes(
     );
 }
 
+/// How many bytes of vertices and indices are filled at once: the staging memory of a lot is all
+/// held until the whole lot is written.
+const MOST_BYTES_FILLED_AT_ONCE: usize = 16 * 1024 * 1024;
+
+/// A mesh, and the memory its vertices and indices are to be written to.
+struct MeshToFill<'a> {
+    mesh: &'a Mesh,
+    vertices: Option<QueueWriteBufferView>,
+    indices: Option<(QueueWriteBufferView, &'a [u8])>,
+}
+
+/// Writes meshes to their memory on all threads, and hands it over.
+fn fill_meshes(mut meshes: Vec<MeshToFill>) {
+    ComputeTaskPool::get_or_init(TaskPool::default).scope(|scope| {
+        for to_fill in &mut meshes {
+            scope.spawn(async move {
+                if let Some(view) = &mut to_fill.vertices {
+                    let len = to_fill.mesh.get_vertex_buffer_size();
+                    to_fill
+                        .mesh
+                        .write_packed_vertex_buffer_data(view.slice(..len));
+                }
+                if let Some((view, bytes)) = &mut to_fill.indices {
+                    view.slice(..bytes.len()).copy_from_slice(bytes);
+                }
+            });
+        }
+    });
+}
+
 impl MeshAllocator {
     /// Returns the buffer and range within that buffer of the metadata for
     /// the mesh with the given ID.
@@ -510,8 +540,9 @@ impl MeshAllocator {
         }
 
         // Vertices and indices are most of the bytes: the memory for them is handed out here, and
-        // filled on all threads.
-        let mut views = Vec::new();
+        // filled on all threads, a lot at a time.
+        let mut lot = Vec::new();
+        let mut lot_bytes = 0;
         for (mesh_id, mesh) in &extracted_meshes.extracted {
             let len = mesh.get_vertex_buffer_size();
             if len == 0 {
@@ -534,23 +565,18 @@ impl MeshAllocator {
                 );
                 Some((view?, bytes))
             });
-            if vertices.is_some() || indices.is_some() {
-                views.push((mesh, vertices, indices));
+            lot_bytes += len + indices.as_ref().map_or(0, |(_, bytes)| bytes.len());
+            lot.push(MeshToFill {
+                mesh,
+                vertices,
+                indices,
+            });
+            if lot_bytes >= MOST_BYTES_FILLED_AT_ONCE {
+                fill_meshes(core::mem::take(&mut lot));
+                lot_bytes = 0;
             }
         }
-        ComputeTaskPool::get_or_init(TaskPool::default).scope(|scope| {
-            for (mesh, vertices, indices) in &mut views {
-                scope.spawn(async move {
-                    if let Some(view) = vertices {
-                        let len = mesh.get_vertex_buffer_size();
-                        mesh.write_packed_vertex_buffer_data(view.slice(..len));
-                    }
-                    if let Some((view, bytes)) = indices {
-                        view.slice(..bytes.len()).copy_from_slice(bytes);
-                    }
-                });
-            }
-        });
+        fill_meshes(lot);
     }
 
     /// Copies vertex array data from a mesh into the appropriate spot in the
@@ -880,6 +906,87 @@ mod tests {
             "a re-extracted mesh was not freed, so its old allocation would leak"
         );
         assert_eq!(mesh_allocator.slab_count(), 0);
+    }
+
+    /// The bytes of a slice of a slab, copied back from the device.
+    fn read_back(
+        slice: MeshBufferSlice,
+        element_size: u64,
+        render_device: &RenderDevice,
+        render_queue: &RenderQueue,
+    ) -> Vec<u8> {
+        let start = u64::from(slice.range.start) * element_size;
+        let size = u64::from(slice.range.end - slice.range.start) * element_size;
+        let copy = render_device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size,
+            usage: BufferUsages::COPY_DST | BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = render_device.create_command_encoder(&Default::default());
+        encoder.copy_buffer_to_buffer(slice.buffer, start, &copy, 0, size);
+        render_queue.submit([encoder.finish()]);
+        copy.slice(..)
+            .map_async(wgpu::MapMode::Read, |result| result.unwrap());
+        render_device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .unwrap();
+        copy.slice(..).get_mapped_range().unwrap().to_vec()
+    }
+
+    /// Meshes that come in one frame are filled at once: each has to get its own data, whether it
+    /// shares a slab or has one of its own.
+    #[test]
+    fn meshes_of_one_frame_each_get_their_own_data() {
+        let (render_device, render_queue) = create_dummy_device();
+        let mut mesh_allocator = mesh_allocator(true);
+        // For the slabs to be read back.
+        mesh_allocator.slab_allocator.extra_buffer_usages = BufferUsages::COPY_SRC;
+
+        let mesh_of = |vertices: u16, value: f32| {
+            test_mesh()
+                .with_inserted_attribute(
+                    Mesh::ATTRIBUTE_POSITION,
+                    (0..vertices)
+                        .map(|vertex| [value, f32::from(vertex), 0.0])
+                        .collect::<Vec<[f32; 3]>>(),
+                )
+                .with_inserted_indices(Indices::U32((0..u32::from(vertices)).rev().collect()))
+        };
+        // The last is over the threshold of the settings: it has a slab of its own.
+        let meshes = [mesh_of(6, 1.0), mesh_of(9, 2.0), mesh_of(90, 3.0)];
+        let mut extracted_meshes = ExtractedAssets::<RenderMesh>::default();
+        for (index, mesh) in meshes.iter().enumerate() {
+            let id = mesh_id(index as u128 + 1);
+            extracted_meshes.extracted.push((id, mesh.clone()));
+            extracted_meshes.added.insert(id);
+        }
+        mesh_allocator.allocate_meshes(
+            &small_slab_settings(),
+            &extracted_meshes,
+            &mut MeshVertexBufferLayouts::default(),
+            &render_device,
+            &render_queue,
+        );
+
+        for (index, mesh) in meshes.iter().enumerate() {
+            let id = mesh_id(index as u128 + 1);
+            let vertices = mesh_allocator.mesh_vertex_slice(&id).unwrap();
+            assert_eq!(
+                read_back(
+                    vertices,
+                    mesh.get_vertex_size(),
+                    &render_device,
+                    &render_queue
+                ),
+                mesh.create_packed_vertex_buffer_data()
+            );
+            let indices = mesh_allocator.mesh_index_slice(&id).unwrap();
+            assert_eq!(
+                read_back(indices, 4, &render_device, &render_queue),
+                mesh.get_index_buffer_bytes().unwrap()
+            );
+        }
     }
 
     /// A mesh flagged `modified` must be freed even when it isn't re-extracted.
