@@ -4,7 +4,6 @@ use alloc::{borrow::ToOwned, boxed::Box, string::ToString, vec::Vec};
 use core::{fmt, marker::PhantomData};
 #[cfg(feature = "std")]
 use std::backtrace::Backtrace;
-#[cfg(feature = "std")]
 use std::time::{Duration, Instant};
 
 use ash::vk;
@@ -349,7 +348,6 @@ pub(crate) struct MemoryBlock {
     pub(crate) mapped_ptr: Option<SendSyncPtr>,
     pub(crate) sub_allocator: Box<dyn SubAllocator>,
     /// When it was last emptied. Something may be in it again.
-    #[cfg(feature = "std")]
     emptied_at: Option<Instant>,
     #[cfg(feature = "visualizer")]
     pub(crate) dedicated_allocation: bool,
@@ -437,7 +435,6 @@ impl MemoryBlock {
             size,
             mapped_ptr,
             sub_allocator,
-            #[cfg(feature = "std")]
             emptied_at: None,
             #[cfg(feature = "visualizer")]
             dedicated_allocation: allocation_scheme != AllocationScheme::GpuAllocatorManaged,
@@ -456,12 +453,9 @@ impl MemoryBlock {
 /// Bytes of empty blocks that a type of memory keeps for what comes next. A world that streams in sends some tens of
 /// megabytes a frame for a few frames, then nothing: without them its blocks are taken from the driver and given back over
 /// and over, and each time the driver holds all who wait for it, for up to ten milliseconds.
-#[cfg(feature = "std")]
 const KEPT_EMPTY_BYTES: u64 = 256 * 1024 * 1024;
 /// How long an empty block is kept, and how often one that was kept too long is given back: never several at once.
-#[cfg(feature = "std")]
 const KEPT_FOR: Duration = Duration::from_secs(10);
-#[cfg(feature = "std")]
 const GIVEN_BACK_EVERY: Duration = Duration::from_secs(1);
 
 #[derive(Debug)]
@@ -474,7 +468,6 @@ pub(crate) struct MemoryType {
     pub(crate) active_general_blocks: usize,
     pub(crate) buffer_device_address: bool,
     /// When it was last looked for blocks kept too long.
-    #[cfg(feature = "std")]
     looked_at: Option<Instant>,
 }
 
@@ -692,13 +685,10 @@ impl MemoryType {
             !mem_block.sub_allocator.supports_general_allocations()
                 || self.active_general_blocks > 1;
         if mem_block.sub_allocator.is_empty() && is_dedicated_or_not_last_general_block {
-            #[cfg(feature = "std")]
-            {
-                mem_block.emptied_at = Some(Instant::now());
-                let is_general = mem_block.sub_allocator.supports_general_allocations();
-                if is_general && self.empty_bytes() <= KEPT_EMPTY_BYTES {
-                    return Ok(());
-                }
+            mem_block.emptied_at = Some(Instant::now());
+            let is_general = mem_block.sub_allocator.supports_general_allocations();
+            if is_general && self.empty_bytes() <= KEPT_EMPTY_BYTES {
+                return Ok(());
             }
             self.give_back(block_idx, device)?;
         }
@@ -720,7 +710,6 @@ impl MemoryType {
     }
 
     /// Bytes of the blocks with nothing in them.
-    #[cfg(feature = "std")]
     fn empty_bytes(&self) -> u64 {
         let empty = self.memory_blocks.iter().flatten().filter(|block| {
             block.sub_allocator.supports_general_allocations() && block.sub_allocator.is_empty()
@@ -729,7 +718,6 @@ impl MemoryType {
     }
 
     /// Gives one block back that nothing has needed for a while, and looks again some time later.
-    #[cfg(feature = "std")]
     fn give_back_unused(&mut self, now: Instant, device: &ash::Device) -> Result<()> {
         if self
             .looked_at
@@ -824,7 +812,6 @@ impl Allocator {
                     .contains(vk::MemoryPropertyFlags::HOST_VISIBLE),
                 active_general_blocks: 0,
                 buffer_device_address: desc.buffer_device_address,
-                #[cfg(feature = "std")]
                 looked_at: None,
             })
             .collect::<Vec<_>>();
@@ -969,12 +956,9 @@ impl Allocator {
 
         self.memory_types[allocation.memory_type_index].free(allocation, &self.device)?;
 
-        #[cfg(feature = "std")]
-        {
-            let now = Instant::now();
-            for memory_type in &mut self.memory_types {
-                memory_type.give_back_unused(now, &self.device)?;
-            }
+        let now = Instant::now();
+        for memory_type in &mut self.memory_types {
+            memory_type.give_back_unused(now, &self.device)?;
         }
 
         Ok(())

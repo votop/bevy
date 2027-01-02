@@ -65,7 +65,11 @@ visualizer = [
     "dep:egui",
     "dep:egui_extras",
 ]
-vulkan = ["dep:ash"]
+# The blocks that are kept empty for a while need a clock. wgpu asks for no `std`.
+vulkan = [
+    "dep:ash",
+    "std",
+]
 
 [lib]
 name = "gpu_allocator"
