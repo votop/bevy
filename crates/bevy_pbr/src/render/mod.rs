@@ -1,3 +1,4 @@
+pub(crate) mod draw_order;
 mod fog;
 mod gpu_preprocess;
 mod light;

@@ -199,6 +199,7 @@ impl Plugin for MeshRenderPlugin {
             SortedRenderPhasePlugin::<Transmissive3d, MeshPipeline>::new(self.debug_flags),
             SortedRenderPhasePlugin::<Transparent3d, MeshPipeline>::new(self.debug_flags),
         ));
+        super::draw_order::build(app);
 
         if let Some(render_app) = app.get_sub_app_mut(RenderApp) {
             render_app

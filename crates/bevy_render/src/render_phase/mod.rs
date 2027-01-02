@@ -555,6 +555,15 @@ where
             .copied()
     }
 
+    /// Where the input uniforms of each entity are: one, or as many as it has copies.
+    pub fn input_uniforms(&self) -> impl Iterator<Item = Range<u32>> {
+        let instances = self.gpu_buffers.render_binned_mesh_instance_buffer.iter();
+        instances.map(|instance| {
+            let first = instance.input_uniform_index;
+            first..first + instance.copy_count
+        })
+    }
+
     /// Returns the [`RenderMultidrawableBin`] for the given [`RenderBinIndex`].
     pub(crate) fn bin(&self, bin_index: RenderBinIndex) -> Option<&RenderMultidrawableBin> {
         self.bins
