@@ -3392,7 +3392,7 @@ mod tests {
             for (instances, metadata, indices) in &inputs {
                 let instances: Vec<GpuRenderBinnedMeshInstance> = instances
                     .iter()
-                    .map(|&(input, bin)| bytemuck::cast([input, bin]))
+                    .map(|&(input, bin)| bytemuck::cast([input, bin, 1, 0]))
                     .collect();
                 ranges.push((
                     append_test_data(
@@ -3426,7 +3426,7 @@ mod tests {
                 assert_eq!(instance_range.start % alignment as u64, 0);
                 assert_eq!(metadata_range.start % alignment as u64, 0);
                 assert_eq!(index_range.start % alignment as u64, 0);
-                let bound_instances: &[[u32; 2]] = bytemuck::cast_slice(
+                let bound_instances: &[[u32; 4]] = bytemuck::cast_slice(
                     &instance_bytes[instance_range.start as usize..instance_range.end as usize],
                 );
                 let bound_metadata: &[[u32; 3]] = bytemuck::cast_slice(
@@ -3441,7 +3441,7 @@ mod tests {
                 // per-batch metadata bases.
                 let unpacked: Vec<_> = bound_instances
                     .iter()
-                    .map(|&[input, bin]| {
+                    .map(|&[input, bin, ..]| {
                         (
                             input,
                             bound_metadata[bound_indices[bin as usize] as usize][0],
