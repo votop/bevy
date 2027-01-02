@@ -4088,6 +4088,13 @@ impl Device {
             .map(|binding| late_sizes_by_binding[binding])
             .collect();
 
+        let can_be_drawn_to = |action: &TextureInitTrackerAction| {
+            let usage = action.texture.desc.usage;
+            usage.contains(wgt::TextureUsages::RENDER_ATTACHMENT)
+        };
+        texture_init_actions.sort_by_key(|action| !can_be_drawn_to(action));
+        let init_actions_of_attachments = texture_init_actions.partition_point(can_be_drawn_to);
+
         let bind_group = BindGroup {
             state: ResourceState::Valid(BindGroupState {
                 raw: Snatchable::new(raw),
@@ -4099,6 +4106,8 @@ impl Device {
             used,
             buffer_init_actions,
             texture_init_actions,
+            init_actions_of_attachments,
+            others_are_initialized: AtomicBool::new(false),
             dynamic_binding_info,
             late_buffer_binding_sizes,
         };

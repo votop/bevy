@@ -20,7 +20,7 @@ use serde::Deserialize;
 #[cfg(feature = "serde")]
 use serde::Serialize;
 
-use wgpu_sync::OnceCell;
+use wgpu_sync::{atomic::AtomicBool, OnceCell};
 use wgt::error::{ErrorType, WebGpuError};
 
 use crate::{
@@ -1777,7 +1777,14 @@ pub struct BindGroup {
     pub(crate) tracking_data: TrackingData,
     pub(crate) used: BindGroupStates,
     pub(crate) buffer_init_actions: Vec<BufferInitTrackerAction>,
+    /// Those of `init_actions_of_attachments` first.
     pub(crate) texture_init_actions: Vec<TextureInitTrackerAction>,
+    /// How many of the textures can be drawn to. A pass may discard their contents, so each pass asks
+    /// them again whether they are initialized.
+    pub(crate) init_actions_of_attachments: usize,
+    /// Whether all the other textures have been found initialized, which lasts: nothing but the end
+    /// of a pass that draws to a texture takes it back.
+    pub(crate) others_are_initialized: AtomicBool,
     /// INVARIANT: Sorted by binding index order.
     pub(crate) dynamic_binding_info: Vec<BindGroupDynamicBindingData>,
     /// Bound sizes of `layout.late_sized_bindings`, in the same order.
@@ -1858,6 +1865,8 @@ impl BindGroup {
             used: BindGroupStates::new(),
             buffer_init_actions: Vec::new(),
             texture_init_actions: Vec::new(),
+            init_actions_of_attachments: 0,
+            others_are_initialized: AtomicBool::new(true),
             dynamic_binding_info: Vec::new(),
             late_buffer_binding_sizes: Vec::new(),
             device,
