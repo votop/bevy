@@ -51,11 +51,13 @@ exclude = [
   "crates/bevy_ecs/fuzz",
   # Not ours: see its README
   "vendor/wgpu-core",
+  "vendor/gpu-allocator",
 ]
 
 # A game takes it from here too, beside the crates of Bevy.
 [patch.crates-io]
 wgpu-core = { path = "vendor/wgpu-core" }
+gpu-allocator = { path = "vendor/gpu-allocator" }
 
 [workspace.lints.clippy]
 doc_markdown = "warn"
